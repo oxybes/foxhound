@@ -83,13 +83,21 @@ if (-not $SeriesS) {
     elseif ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' }
 }
 if ($Dlss -ne 'off') {
-    $sl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else { 'C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64' }
-    if (Test-Path (Join-Path $sl 'sl.interposer.dll')) {
-        $settings.VICTORY_DLSS = '1'; $settings.VICTORY_DLSS_MODE = $Dlss; $settings.VICTORY_STREAMLINE_DIR = $sl
-        if ($FrameGen) { $settings.VICTORY_FRAMEGEN = '1' }
-    } else {
-        Write-Host "No NVIDIA Streamline in $sl (set VICTORY_STREAMLINE_DIR, see README): running without DLSS."
+    # The folder in the window, and nothing else. With none, or none holding sl.interposer.dll, stop: a run
+    # that goes on without DLSS loses frame generation and the upscaling asked for, and the mistake shows up
+    # as a wrong picture rather than as a missing SDK.
+    $sl = $env:VICTORY_STREAMLINE_DIR
+    if (-not $sl) {
+        Write-Host "VICTORY_STREAMLINE_DIR is not set, so no sl.interposer.dll was found (checked no path): stopping, since DLSS was asked for. Set VICTORY_STREAMLINE_DIR to the Streamline folder or pass -Dlss off to run without it."
+        exit 2
     }
+    $slDll = Join-Path $sl 'sl.interposer.dll'
+    if (-not (Test-Path $slDll)) {
+        Write-Host "No NVIDIA Streamline in ${sl}: $slDll is missing (set VICTORY_STREAMLINE_DIR, see README): stopping, since DLSS was asked for. Pass -Dlss off to run without it."
+        exit 2
+    }
+    $settings.VICTORY_DLSS = '1'; $settings.VICTORY_DLSS_MODE = $Dlss; $settings.VICTORY_STREAMLINE_DIR = $sl
+    if ($FrameGen) { $settings.VICTORY_FRAMEGEN = '1' }
 }
 if ($Fps -gt 0) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $Fps) }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
@@ -105,8 +113,21 @@ if (Test-Path -LiteralPath $Exe -PathType Container) {
     if ($found.Count -ne 1) { Write-Host "$Exe is a folder without one clear executable: give the program's .exe."; return }
     $Exe = $found[0].FullName
 }
-# Switches left over in this window are cleared; path settings stay (victory.toml gives them otherwise).
-$paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR'
+# Two runs of this build at once (a prepare while playing, or two prepares) would want the same cache and
+# the same pipeline book; the machine wrapper has the same guard. Only this build's executable counts.
+$running = @(Get-Process -Name 'victory' -ErrorAction SilentlyContinue | Where-Object {
+        try { $_.Path -and ([IO.Path]::GetFullPath($_.Path) -eq $victory) } catch { $false }
+    })
+if ($running.Count -gt 0) {
+    Write-Host ("Already running: {0} (pid {1}). Close it first." -f $victory, (($running | ForEach-Object Id) -join ', '))
+    exit 2
+}
+# Switches left over in this window are cleared; path settings and the switches victory.toml cannot give stay
+# (the eight after the paths are read by the engine, by the tools, or by the title profile's status, and are
+# named in AGENTS.md 2.2 and the comments where the code reads them).
+$paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR',
+    'VICTORY_TITLE_PROFILE', 'VICTORY_TITLE_PROFILE_DIR', 'VICTORY_PROFILE_ANY_EXE', 'VICTORY_BCPACK_TABLES',
+    'VICTORY_LOG', 'VICTORY_PIPELINE_LIST', 'VICTORY_WARM_PROCESSES', 'VICTORY_FACE_SHAPES_FIRST_USE'
 Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 
@@ -121,15 +142,106 @@ if (-not $NoPrepare) {
         # Shaders: once per build and per set of switches (some change a translation; what is translated
         # already is found again, so a needless pass costs half a minute).
         $exeInfo = Get-Item $victory
-        # The title profile decides translations too: its state line (which profile, its tables and roles) is part
-        # of the stamp, so that a profile installed or changed later translates again.
+        # The title profile decides translations too, so the stamp carries a hash of the installed
+        # profile.toml: editing that file must translate again, and its status summary (which a comment does
+        # not change) would not notice. The file is the one the status line names in its `file=` field, found
+        # the way the launcher finds it (apps\victory\src\title_profile.rs, `status_line`). A file the status
+        # names but that cannot be read gets a word of its own, `unreadable`, not the empty field an
+        # unfinished Get-FileHash left behind (its failure is not terminating, so -ErrorAction Stop is what
+        # makes the catch see it). A profile the status refuses outright is `none`: such a run translates
+        # without a profile, so its key is the same as a run with none.
         $profileLine = @(& $victory title-profile status $Exe 2>$null | Where-Object { "$_" -like 'PROFILE *' }) -join ' '
-        $stamp = "$($exeInfo.Length) $($exeInfo.LastWriteTimeUtc.Ticks) $env:VICTORY_HOST_WAVE $profileLine " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')
+        # A profile path holding two consecutive spaces cannot survive the status line: `field()`
+        # (apps\victory\src\title_profile.rs:241) joins every run of whitespace into one space, so the
+        # path read here does not exist and the run is stamped `none` -- as if there were no profile at
+        # all; an edit to that profile would then not stamp a translation. Accepted: no installed profile
+        # has such a path, and the mistake would point at the folder's name, not at this script.
+        $profileFile = if ($profileLine -match '(?:^|\s)file=(.+?)(?:\s*\||$)') { $Matches[1].Trim() } else { '' }
+        $profileHash = if ($profileFile -and (Test-Path -LiteralPath $profileFile)) {
+            try { (Get-FileHash -LiteralPath $profileFile -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() }
+            catch { 'unreadable' }
+        } else { 'none' }
+        # The folders decide which translations are found, and they come from the environment or from the
+        # config file's [paths]. `config` prints what the run itself resolves (apps\victory\src\main.rs,
+        # `show_config`), so a run without VICTORY_CACHE_DIR / VICTORY_DATA_DIR -- the documented direct
+        # invocation -- does not stamp two empty fields and skip the prepare for a different [paths].
+        # A field `config` does not give falls back to the environment only when that value is there;
+        # with neither, stop: a placeholder would stamp two different [paths] alike, and the prepare
+        # would then be skipped for a cache that holds other translations.
+        $cacheDir = $null
+        $dataDir = $null
+        foreach ($line in @(& $victory config 2>$null)) {
+            $l = "$line"
+            if ($l -match '^cache_dir\s*:\s*(.*)$') { $cacheDir = $Matches[1].Trim() }
+            elseif ($l -match '^data_dir\s*:\s*(.*)$') { $dataDir = $Matches[1].Trim() }
+        }
+        $configExit = $LASTEXITCODE
+        if (-not $cacheDir) { $cacheDir = $env:VICTORY_CACHE_DIR }
+        if (-not $dataDir) { $dataDir = $env:VICTORY_DATA_DIR }
+        if (-not $cacheDir -or -not $dataDir) {
+            $missing = @()
+            if (-not $cacheDir) { $missing += 'cache_dir' }
+            if (-not $dataDir) { $missing += 'data_dir' }
+            Write-Host ("'victory config' gave no {0} (exit {1}): the cache and data folders decide which translations are found, so this run cannot be stamped. Set VICTORY_CACHE_DIR / VICTORY_DATA_DIR or fix the config file." -f ($missing -join ' and no '), $configExit)
+            exit 2
+        }
+        # Only the switches that change a translation: the shader cache's key, which
+        # crates\victory-gpu\src\shader_cache.rs builds (`build`, lines 62-186) from a list kept by hand
+        # there (lines 83-134, including VICTORY_LDS_UNBOUNDED at line 111, read at lines 313-316 and
+        # applied by `with_lds_unbounded` at line 228; crates\victory-shader\src\emit\lower.rs line 770)
+        # plus `victory_shader::emit::switch_names()` at line 145, which crates\victory-shader\build.rs
+        # fills by scanning that crate's src for "VICTORY_..." literals (lines 51-64). The list below is
+        # that union, sorted, 65 names; the scan also finds the two build-time names the build itself sets,
+        # VICTORY_SHADER_SOURCE_HASH and VICTORY_SHADER_SWITCHES. A launcher switch outside this list
+        # cannot change a translation. The launcher's own launcher\Launcher.cs keeps a different list,
+        # NotOfShaders (line 831): what a launched run does not hand to the shaders at all (DLSS, frame
+        # rate, log level, ...), not the complement of this one (it omits several names here and names
+        # several that are not switches).
+        $ofShaders = @(
+            'VICTORY_ADAPTER', 'VICTORY_AMD_DIMS_APART', 'VICTORY_AMD_FOLD_BITS', 'VICTORY_ATOMIC_SUB_LOOP',
+            'VICTORY_BVH_BOUNDS', 'VICTORY_BVH_BUILDER', 'VICTORY_BVH_FENCES', 'VICTORY_CONSOLE_DXC',
+            'VICTORY_CUT_LANE_COUNT', 'VICTORY_D3D12_DEBUG', 'VICTORY_DESC_WHY', 'VICTORY_DIFF_ONLY',
+            'VICTORY_DXIL', 'VICTORY_EARLY_DEPTH', 'VICTORY_EMIT_DUMP', 'VICTORY_F16_NEAREST',
+            'VICTORY_FAULT_NOTES_WAVE', 'VICTORY_FILTER_3D', 'VICTORY_FIRST_HALF', 'VICTORY_FIRSTLANE_OWN',
+            'VICTORY_GROUP_SYNC', 'VICTORY_HEAP_VIEW_ADDRESSES', 'VICTORY_HELPER_OWN', 'VICTORY_HOST_FLOAT',
+            'VICTORY_HW_RT', 'VICTORY_HW_RT_CENSUS', 'VICTORY_HW_RT_LIFT', 'VICTORY_INT_NATIVE',
+            'VICTORY_LDS_BOUNDS', 'VICTORY_LDS_FIRST_INIT', 'VICTORY_LDS_LOOP_ATOMICS', 'VICTORY_LDS_UNBOUNDED',
+            'VICTORY_LOOP_TRIPS', 'VICTORY_LOOPS_WAVE', 'VICTORY_MEET_LOWERING', 'VICTORY_MEMORY_NEAR',
+            'VICTORY_MESH_OUTPUT_STRICT', 'VICTORY_NAN_GUARD', 'VICTORY_NULL_VIEW', 'VICTORY_PC_DXC',
+            'VICTORY_PROBE', 'VICTORY_RDNA_FLOAT', 'VICTORY_REF_PS', 'VICTORY_REF_VS', 'VICTORY_SHADER_CENSUS',
+            'VICTORY_SHADER_LOOP_LIMIT', 'VICTORY_SHADER_OPT', 'VICTORY_SHADER_SOURCE_HASH', 'VICTORY_SHADER_SWITCHES',
+            'VICTORY_SHADOW_RAYS_LIT', 'VICTORY_STALL_LANES', 'VICTORY_STRICT_JOINS', 'VICTORY_TYPED_STORE_BASE',
+            'VICTORY_USER_NODE', 'VICTORY_WARP', 'VICTORY_WATER_ALL_WRITE', 'VICTORY_WATER_LOCAL_PLAIN',
+            'VICTORY_WATER_TILE_APPEND', 'VICTORY_WAVE_DEEP_SKIPS', 'VICTORY_WAVE_LOCAL', 'VICTORY_WAVE_OWN_BITS',
+            'VICTORY_WAVE_WHY', 'VICTORY_WAVE_WIDE', 'VICTORY_WAVE_WIDE_GENERIC', 'VICTORY_WAVE_WIDE_REFUSED'
+        )
+        $translated = $settings.GetEnumerator() | Where-Object { $ofShaders -contains $_.Name } | Sort-Object Name |
+            ForEach-Object { "$($_.Name)=$($_.Value)" }
+        # What a translation depends on: this build's executable, the host wave, the installed profile's
+        # contents, the cache and data folders (translations live in the cache), and those switches alone. A
+        # switch that only changes the run (frame generation, DLSS mode, the frame rate, the pipeline book,
+        # the log level) leaves the stamp alone and costs no translation.
+        $stamp = (@(
+            "exe=$($exeInfo.Length) $($exeInfo.LastWriteTimeUtc.Ticks)"
+            "wave=$env:VICTORY_HOST_WAVE"
+            "profile=$profileHash"
+            "cache=$cacheDir"
+            "data=$dataDir"
+        ) + @($translated)) -join "`n"
         $stampFile = Join-Path $env:LOCALAPPDATA "victory\prepared-$Build.txt"
-        if ((Get-Content $stampFile -Raw -ErrorAction SilentlyContinue) -ne $stamp) {
+        if ((Get-Content $stampFile -Raw -Encoding UTF8 -ErrorAction SilentlyContinue) -ne $stamp) {
             Write-Host 'Translating the program''s shaders (once per build: a few minutes, up to 15 on a first install; it uses the processor, not the card)...'
             & $victory shaders (Split-Path -Parent $Exe) 2>&1 | ForEach-Object { $l = "$_"; if ($l -match '^\d+ shaders in the cache') { Write-Host "  $l" } elseif ($l -notmatch '^\d{4}-\d\d-\d\dT') { $l } } | Select-Object -Last 3
-            if ($LASTEXITCODE -eq 0) { [IO.File]::WriteAllText($stampFile, $stamp) }
+            if ($LASTEXITCODE -eq 0) {
+                # Beside the stamp first, then moved over it: a prepare killed mid-write leaves the old stamp
+                # whole instead of a half one that would translate on the next run. Flushed to the disk
+                # before the rename, so that a power cut cannot leave a renamed, half-written stamp.
+                $stampNew = "$stampFile.new"
+                $stampBytes = [Text.UTF8Encoding]::new($false).GetBytes($stamp)
+                $stream = [IO.File]::Open($stampNew, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                try { $stream.Write($stampBytes, 0, $stampBytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+                Move-Item -LiteralPath $stampNew -Destination $stampFile -Force
+            }
         }
         Write-Host 'Compiling the pipelines earlier runs asked for (seconds, or minutes after a new build or driver)...'
         & $victory warm 2>&1 | ForEach-Object { $l = "$_"; if ($l -match '^\d+ of \d+') { Write-Host "  $l" } elseif ($l -notmatch '^\d{4}-\d\d-\d\dT') { $l } } | Select-Object -Last 2
@@ -138,7 +250,16 @@ if (-not $NoPrepare) {
 if ($PrepareOnly) { return }
 $log = Join-Path $logs ('foxhound-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
 $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
-$writer.WriteLine("# console=$console build=$Build switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
+# The header carries the switches this script sets and every inherited setting it keeps (the `$paths`
+# names), so that a VICTORY_LOG, VICTORY_FACE_SHAPES_FIRST_USE or VICTORY_TITLE_PROFILE from the window
+# shows up in the log instead of changing the run invisibly. The inherited settings get a line of their
+# own: a reader that splits the first line on "switches:" keeps seeing just the switches.
+$switches = ($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '
+$inherited = @($paths | Where-Object { $null -ne [Environment]::GetEnvironmentVariable($_) } | ForEach-Object {
+        "$_=$([Environment]::GetEnvironmentVariable($_))"
+    }) -join ' '
+$writer.WriteLine("# console=$console build=$Build switches: $switches")
+if ($inherited) { $writer.WriteLine("# paths: $inherited") }
 Write-Host "Log: $log"
 Push-Location $repo   # victory.toml is read from here
 try { & $victory run $Exe --console $console --execute 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line } }
