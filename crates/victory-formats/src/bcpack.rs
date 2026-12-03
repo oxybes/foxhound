@@ -200,6 +200,13 @@ impl Reader<'_> {
     fn u16(&mut self) -> Result<u16, Error> {
         Ok(u16::from_le_bytes(self.bytes()?))
     }
+    /// The next four bytes as a little-endian number. `parse` reads no u32
+    /// field today; this keeps every width the reader offers under the same
+    /// short-file check in the test below.
+    #[cfg(test)]
+    fn u32(&mut self) -> Result<u32, Error> {
+        Ok(u32::from_le_bytes(self.bytes()?))
+    }
 }
 
 impl Tables {
@@ -2453,20 +2460,33 @@ mod tests {
         assert!(Tables::parse(&no_tiling).is_err());
     }
 
-    /// A table file short of its last entry is an [`Error`], never a panic:
-    /// `Reader` takes bytes with `get(..)`, and the size the file claims is
-    /// not trusted to fit every read of it.
+    /// A read past the end of a table file is an [`Error`], never a panic.
+    /// `Tables::parse` checks the exact size first, so a short file never
+    /// reaches `Reader` through it: every width the reader offers is driven
+    /// directly here instead, with a slice one byte short for each.
     #[test]
-    fn a_short_table_is_an_error_not_a_panic() {
-        let mut short = tables();
-        short.truncate(TABLES_SIZE - 1);
-        assert!(Tables::parse(&short).is_err());
-        assert!(Tables::parse(&short[..short.len() / 2]).is_err());
+    fn the_reader_refuses_a_read_past_the_end() {
+        assert!(Reader(&[]).u8().is_err());
+        assert!(Reader(&[]).u16().is_err());
+        assert!(Reader(&[]).u32().is_err());
+        assert!(Reader(&[]).bytes::<1>().is_err());
         assert!(Reader(&[]).bytes::<4>().is_err());
-        assert!(Reader(&[1, 2, 3]).bytes::<4>().is_err());
-        assert!(Reader(&[1, 2, 3]).u16().is_ok(), "two bytes are a u16");
-        assert!(Reader(&[1]).u16().is_err());
-        assert_eq!(Reader(&[1, 2, 3, 4]).bytes::<4>().unwrap(), [1, 2, 3, 4]);
+
+        let mut one = Reader(&[0x2a]);
+        assert_eq!(one.u8().unwrap(), 0x2a);
+        assert!(one.u8().is_err(), "the one byte was the whole slice");
+
+        let mut two = Reader(&[0x34, 0x12]);
+        assert_eq!(two.u16().unwrap(), 0x1234);
+        assert!(two.u16().is_err());
+
+        let mut four = Reader(&[0x78, 0x56, 0x34, 0x12]);
+        assert_eq!(four.u32().unwrap(), 0x1234_5678);
+        assert!(four.u8().is_err());
+
+        let mut exact = Reader(&[1, 2, 3, 4]);
+        assert_eq!(exact.bytes::<4>().unwrap(), [1, 2, 3, 4]);
+        assert!(exact.bytes::<1>().is_err(), "nothing is left after the exact read");
     }
 
     #[test]

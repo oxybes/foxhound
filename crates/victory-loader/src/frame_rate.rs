@@ -84,6 +84,14 @@ pub fn parse_max_step(spec: &str) -> Option<f32> {
 /// Bytes of a settings object worth dumping.
 pub const SETTINGS_BYTES: usize = 0x400;
 
+/// The largest byte offset a profile may name into a settings object's vtable
+/// (`settings.slot`) and into the object itself (`settings.offset`). The
+/// console object keeps its methods in a short vtable and its settings well
+/// inside this; a garbled profile outside these bounds is treated as "not set
+/// up" rather than read at an arbitrary address.
+const SETTINGS_SLOT_MAX: usize = 0x1000;
+const SETTINGS_OFFSET_MAX: usize = 0x10_000;
+
 /// Where a program keeps a settings object, from the title profile's places
 /// (`settings.root`, `settings.slot`, `settings.method`, `settings.offset`):
 /// a pointer at `root` in the image, the object at +8 of what it points to,
@@ -108,7 +116,15 @@ pub struct SettingsPlace {
 pub unsafe fn settings_snapshot(base: usize, size: usize, place: SettingsPlace) -> Option<(usize, Vec<u8>)> {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    if place.root + 8 > size {
+    // All four numbers come from a profile's `[[place]]`: each is checked
+    // before it is used as an offset, so a garbled profile is "not set up",
+    // never an arbitrary read (or a wrapped sum in a release build).
+    if place.root.checked_add(8).is_none_or(|end| end > size)
+        || place.slot > SETTINGS_SLOT_MAX
+        || !place.slot.is_multiple_of(8)
+        || place.offset > SETTINGS_OFFSET_MAX
+        || place.method.checked_add(8).is_none_or(|end| end > size)
+    {
         return None;
     }
     let read = |at: usize, len: usize| -> Option<Vec<u8>> {
@@ -119,13 +135,15 @@ pub unsafe fn settings_snapshot(base: usize, size: usize, place: SettingsPlace) 
         (ok != 0 && got == len).then_some(out)
     };
     let u64_at = |at: usize| read(at, 8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])) as usize);
-    let root = u64_at(base + place.root).filter(|&p| p != 0)?;
-    let object = u64_at(root + 8).filter(|&p| p != 0)?;
+    let root = u64_at(base.checked_add(place.root)?).filter(|&p| p != 0)?;
+    let object = u64_at(root.checked_add(8)?).filter(|&p| p != 0)?;
     let vtable = u64_at(object).filter(|&p| p != 0)?;
-    if u64_at(vtable + place.slot)? != base + place.method {
+    let method = base.checked_add(place.method)?;
+    if u64_at(vtable.checked_add(place.slot)?)? != method {
         return None;
     }
-    let at = object + place.offset;
+    let at = object.checked_add(place.offset)?;
+    at.checked_add(SETTINGS_BYTES)?;
     Some((at, read(at, SETTINGS_BYTES)?))
 }
 
@@ -197,5 +215,43 @@ mod tests {
     fn no_limit_steps_at_1000() {
         assert_eq!(sim_rate(0), 1000);
         assert_eq!(sim_rate(60), 60);
+    }
+
+    /// A settings object laid out in this process's memory: the image holds a
+    /// pointer at `root` to the object's holder, the holder points at the
+    /// object, the object points at its vtable, and the method is the image's.
+    /// A garbled `[[place]]` must be "not set up", never a read elsewhere.
+    #[cfg(windows)]
+    #[test]
+    fn a_garbled_settings_place_is_not_read() {
+        let mut image = vec![0u8; 0x1000];
+        let base = image.as_ptr() as usize;
+        let method = 0x100usize;
+        let slot = 0x48usize;
+        let offset = 0x80usize;
+        let mut holder = vec![0u64; 2];
+        let mut object = vec![0u8; SETTINGS_BYTES + offset];
+        let mut vtable = vec![0u64; 16];
+        vtable[slot / 8] = (base + method) as u64;
+        object[..8].copy_from_slice(&(vtable.as_ptr() as u64).to_le_bytes());
+        for (i, b) in object[offset..offset + SETTINGS_BYTES].iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        holder[1] = object.as_ptr() as u64;
+        image[0x40..0x48].copy_from_slice(&(holder.as_ptr() as u64).to_le_bytes());
+        let place = SettingsPlace { root: 0x40, slot, method, offset };
+        let (at, bytes) = unsafe { settings_snapshot(base, image.len(), place) }.expect("the laid-out object");
+        assert_eq!(at, object.as_ptr() as usize + offset);
+        assert_eq!(bytes, object[offset..offset + SETTINGS_BYTES].to_vec());
+        // Each number out of its sane range: no read, and no wrapped offset.
+        for bad in [
+            SettingsPlace { slot: SETTINGS_SLOT_MAX + 8, ..place },
+            SettingsPlace { slot: slot + 1, ..place },
+            SettingsPlace { offset: SETTINGS_OFFSET_MAX + 1, ..place },
+            SettingsPlace { method: usize::MAX, ..place },
+            SettingsPlace { root: usize::MAX - 4, ..place },
+        ] {
+            assert!(unsafe { settings_snapshot(base, image.len(), bad) }.is_none(), "{bad:?}");
+        }
     }
 }

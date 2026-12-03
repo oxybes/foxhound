@@ -53,7 +53,7 @@ victory run <exe> [--execute] [--unimplemented trap|zero] [--strict]
 victory caches [--delete] [--older | --start-over [--everything]]
 victory warm [--jobs N] [--limit N] [--again] [--used]
 victory title-profile status <exe>
-victory title-profile install <profile.toml> <exe>
+victory title-profile install <profile.toml> <exe> [--allow-empty-roles]
 victory title-profile pipelines <out>
 victory upscaler-check [--device] [--present]
 victory config

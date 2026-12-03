@@ -366,9 +366,9 @@ fn picked_profile(chosen: &Path) -> PathBuf {
 
 /// Installs the profile `chosen` for the executable hashing to `hash`, with
 /// a BCPack table file beside it that the profile does not name (copied as
-/// `bcpack-tables.bin`). A profile that names no shader for a role the engine
-/// reads at run time is refused, or with `allow_empty_roles` installed anyway;
-/// the roles it leaves empty are returned.
+/// `bcpack-tables.bin`). A profile that names no shader for a role an install
+/// refuses to leave empty is refused, or with `allow_empty_roles` installed
+/// anyway; the roles it leaves empty (both lists) are returned.
 ///
 /// Both files go into the same new folder before it is swapped into place (see
 /// [`victory_profile::install_file_then`]): the previous order wrote the
@@ -420,15 +420,18 @@ pub(crate) fn command(action: crate::ProfileAction) -> anyhow::Result<()> {
                     }
                     println!("{}", status_line(&exe, &hash));
                 }
-                Err(victory_profile::Refused::EmptyRoles(empty)) => {
-                    for (role, why) in &empty {
+                Err(victory_profile::Refused::EmptyRoles { refused, reported }) => {
+                    for (role, why) in refused.iter().chain(reported.iter()) {
                         println!("role {role} is empty: {why}");
                     }
-                    let refused = victory_profile::Refused::EmptyRoles(empty);
+                    let refused = victory_profile::Refused::EmptyRoles { refused, reported };
                     println!("PROFILE refused {} | {}", field(&refused.to_string()), field(&profile.display().to_string()));
                     anyhow::bail!("nothing was installed: {refused}");
                 }
-                Err(e) => println!("PROFILE refused {} | {}", field(&e.to_string()), field(&profile.display().to_string())),
+                Err(e) => {
+                    println!("PROFILE refused {} | {}", field(&e.to_string()), field(&profile.display().to_string()));
+                    anyhow::bail!("nothing was installed: {e}");
+                }
             }
         }
         #[cfg(windows)]
@@ -556,9 +559,10 @@ mod tests {
         );
         let profile = Profile::parse(&text, Path::new("."), &[1u8; 32]).unwrap();
         victory_profile::install(Some(profile));
-        let all = victory_profile::LOAD_BEARING_ROLES.len();
         let line = run_line(true);
-        assert!(line.contains(&format!("roles={all}/{all}")), "{line}");
+        // The denominator is a literal here: both role lists, 12 + 2. A list
+        // that lost or gained a role must fail this, not follow itself.
+        assert!(line.contains("roles=14/14"), "{line}");
         assert!(line.contains("profile_blake3=") && line.ends_with(" | bcpack=ok"), "{line}");
         assert!(victory_profile::empty_load_bearing(victory_profile::get().unwrap()).is_empty(), "{line}");
     }

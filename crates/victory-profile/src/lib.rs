@@ -54,30 +54,57 @@ pub const ROLES: &[&str] = &[
     "pass.",
 ];
 
-/// The roles the engine reads while the title runs, and what the title loses
-/// with a profile that names no shader for one: the list an install checks, so
-/// that a role missing from a profile is said when it is installed rather than
-/// lost in a frame. The translator's roles are switches by design, except
-/// `lds_unbounded` (the engine asks for it at run time, and without it the
-/// programs keep their bounds checks); `pass.*` feeds a diagnostics census,
-/// and `early_pipeline` and `cull_census` are read by nothing, so none of
-/// those others is here (`docs/title-profile-format.md`).
-pub const LOAD_BEARING_ROLES: &[(&str, &str)] = &[
-    ("bake", "the textures a bake's pixel shaders pick by index are not uploaded before they draw, and their pipelines are not made at creation"),
-    ("bake_geometry", "pixel shaders of a bake are not caught by its geometry stage, so their textures are not uploaded"),
-    ("face_shapes", "the character's face is lost for the scene: its blend-shape program is not made at first use, and its once-only dispatch is dropped"),
-    ("interface_composite", "frame generation cannot tell the picture before the interface apart, so the interface is generated too"),
-    ("scene_input", "a first-scene producer is made when the first frame needs it, and that frame can miss it"),
-    ("leave_out", "no pipeline of the role is left out: all of them are made and compiled"),
-    ("lds_unbounded", "the programs keep their shared-memory bounds checks instead of the title's own reads"),
-    ("rt_resolve", "hit resolves are not left out while ray tracing is skipped, and clog the cold compile queue"),
-    ("probe_ray_activation", "ray activation is not left out while probe rays are skipped, and screens take a magenta cast"),
-    ("ambient.resolve", "the stand-in for indirect light has no reflection resolve input"),
-    ("ambient.radiance", "the stand-in for indirect light has no radiance input"),
-    ("ambient.air", "the stand-in for indirect light has no air input"),
-    ("ambient.miss", "the stand-in for indirect light has no miss input"),
-    ("water.leave_out", "VICTORY_WATER_LEAVE_OUT=1 leaves nothing out: the water programs run"),
-];
+/// Defines the two role lists an install reads, and their union in the order
+/// the engine's role count is written: the roles an install refuses a profile
+/// for leaving empty, then the ones it only reports.
+macro_rules! role_lists {
+    (
+        refuse: $(($rrole:literal, $rcost:literal),)*
+        report: $(($prole:literal, $pcost:literal),)*
+    ) => {
+        /// The roles whose absence an install refuses: the engine asks for one
+        /// while the title runs, and a profile that names no shader for it
+        /// turns a feature off silently, so the install stops (unless
+        /// `--allow-empty-roles`) rather than let a frame lose it
+        /// ([`Refused::EmptyRoles`]). Each with what leaving it empty costs.
+        pub const REFUSE_EMPTY_ROLES: &[(&str, &str)] = &[$(($rrole, $rcost)),*];
+
+        /// The roles the engine reads at run time whose absence loses nothing
+        /// a profile can supply: an install and a run name each with its cost
+        /// and go on. `lds_unbounded` is set for this title by no switch (the
+        /// old tree's `VICTORY_LDS_BOUNDS` was never set by our launcher, the
+        /// current tree has `VICTORY_LDS_UNBOUNDED` at `emit/lower.rs`), and
+        /// its 25 program hashes are private to upstream's profile, so a
+        /// profile cannot be expected to fill it; `probe_ray_activation` is
+        /// read only when `VICTORY_ACTIVATE_RAYS=0`, which nothing sets
+        /// (`pipeline/make.rs`).
+        pub const REPORT_ONLY_ROLES: &[(&str, &str)] = &[$(($prole, $pcost)),*];
+
+        /// Both lists: the engine's role count, what `roles=<n>/<N>` counts a
+        /// profile against. An install refuses only [`REFUSE_EMPTY_ROLES`];
+        /// the rest are said and the install goes on.
+        pub const LOAD_BEARING_ROLES: &[(&str, &str)] = &[$(($rrole, $rcost),)* $(($prole, $pcost),)*];
+    };
+}
+
+role_lists! {
+    refuse:
+        ("bake", "the textures a bake's pixel shaders pick by index are not uploaded before they draw, and their pipelines are not made at creation"),
+        ("bake_geometry", "pixel shaders of a bake are not caught by its geometry stage, so their textures are not uploaded"),
+        ("face_shapes", "the character's face is lost for the scene: its blend-shape program is not made at first use, and its once-only dispatch is dropped"),
+        ("interface_composite", "frame generation cannot tell the picture before the interface apart, so the interface is generated too"),
+        ("scene_input", "a first-scene producer is made when the first frame needs it, and that frame can miss it"),
+        ("leave_out", "no pipeline of the role is left out: all of them are made and compiled"),
+        ("rt_resolve", "hit resolves are not left out while ray tracing is skipped, and clog the cold compile queue"),
+        ("ambient.resolve", "the stand-in for indirect light has no reflection resolve input"),
+        ("ambient.radiance", "the stand-in for indirect light has no radiance input"),
+        ("ambient.air", "the stand-in for indirect light has no air input"),
+        ("ambient.miss", "the stand-in for indirect light has no miss input"),
+        ("water.leave_out", "VICTORY_WATER_LEAVE_OUT=1 leaves nothing out: the water programs run"),
+    report:
+        ("lds_unbounded", "the programs keep their shared-memory bounds checks instead of the title's own reads"),
+        ("probe_ray_activation", "ray activation is not left out while probe rays are skipped, and screens take a magenta cast"),
+}
 
 /// The roles that decide how a shader is translated: they, and the code
 /// patches, make the profile's [`Profile::translation_key`].
@@ -305,9 +332,13 @@ pub enum Refused {
     /// A table's file is not there, or its hash differs.
     Table(String),
     /// The install was refused: the profile names no shader for these roles
-    /// the engine reads at run time ([`LOAD_BEARING_ROLES`]), each with what
-    /// it is for (`--allow-empty-roles` installs it anyway).
-    EmptyRoles(Vec<(&'static str, &'static str)>),
+    /// the engine reads at run time ([`REFUSE_EMPTY_ROLES`]), each with what
+    /// it is for (`--allow-empty-roles` installs it anyway). `reported` are
+    /// the empty roles of [`REPORT_ONLY_ROLES`], said but not refused.
+    EmptyRoles {
+        refused: Vec<(&'static str, &'static str)>,
+        reported: Vec<(&'static str, &'static str)>,
+    },
 }
 
 impl std::fmt::Display for Refused {
@@ -325,8 +356,8 @@ impl std::fmt::Display for Refused {
             Refused::Missing(what) => write!(f, "the title profile has no {what}"),
             Refused::Value { group, value } => write!(f, "the patch group {group} needs the value {value}, which this run has not: not applied"),
             Refused::Table(why) => write!(f, "a title profile table was refused: {why}"),
-            Refused::EmptyRoles(roles) => {
-                let names: Vec<&str> = roles.iter().map(|(role, _)| *role).collect();
+            Refused::EmptyRoles { refused, .. } => {
+                let names: Vec<&str> = refused.iter().map(|(role, _)| *role).collect();
                 write!(
                     f,
                     "the title profile names no shader for the roles the engine reads at run time: {} (--allow-empty-roles installs it anyway)",
@@ -904,11 +935,24 @@ fn names_role(profile: &Profile, role: &str) -> bool {
     profile.shaders.keys().any(|named| plays_known(role, named))
 }
 
-/// The roles of [`LOAD_BEARING_ROLES`] the profile names no shader for, with
-/// what each is for: what an install prints and refuses on
-/// (`--allow-empty-roles` installs it anyway), and what a run says at info.
+/// The roles of [`LOAD_BEARING_ROLES`] (both lists) the profile names no
+/// shader for, with what each is for: what a run says at info, and what an
+/// install says before it goes on or stops.
 pub fn empty_load_bearing(profile: &Profile) -> Vec<(&'static str, &'static str)> {
     LOAD_BEARING_ROLES.iter().copied().filter(|&(role, _)| !names_role(profile, role)).collect()
+}
+
+/// The roles of [`REFUSE_EMPTY_ROLES`] the profile names no shader for, with
+/// what each costs: an install refuses on these ([`Refused::EmptyRoles`])
+/// unless `--allow-empty-roles` is given.
+pub fn empty_refuse_roles(profile: &Profile) -> Vec<(&'static str, &'static str)> {
+    REFUSE_EMPTY_ROLES.iter().copied().filter(|&(role, _)| !names_role(profile, role)).collect()
+}
+
+/// The roles of [`REPORT_ONLY_ROLES`] the profile names no shader for, with
+/// what each costs: an install and a run name these and go on.
+pub fn empty_report_only_roles(profile: &Profile) -> Vec<(&'static str, &'static str)> {
+    REPORT_ONLY_ROLES.iter().copied().filter(|&(role, _)| !names_role(profile, role)).collect()
 }
 
 /// How many of [`LOAD_BEARING_ROLES`] the profile names shaders for.
@@ -1392,9 +1436,9 @@ pub const OPTIONAL_TABLES: &[&str] = &["pipelines"];
 
 /// Installs the profile at `chosen` (a profile file) for `executable`: it is
 /// read and checked first (a malformed profile, a table file not beside it, or
-/// a role the engine reads at run time that the profile leaves empty is
-/// refused and nothing is written; one for another copy of the executable only
-/// with `VICTORY_PROFILE_ANY_EXE` on), then it and its table files are copied
+/// a role of [`REFUSE_EMPTY_ROLES`] that the profile leaves empty is refused
+/// and nothing is written; one for another copy of the executable only with
+/// `VICTORY_PROFILE_ANY_EXE` on), then it and its table files are copied
 /// into `into` ([`installed_place`]) under the names the profile gives,
 /// whatever names they had. An [optional table](OPTIONAL_TABLES) whose file is
 /// missing or does not hash is left out with a warning. The folder it went to.
@@ -1416,10 +1460,10 @@ pub fn install_file(chosen: &Path, executable: &[u8; 32], into: &Path) -> Result
 }
 
 /// [`install_file`], with `allow_empty_roles`: a profile that names no shader
-/// for a role of [`LOAD_BEARING_ROLES`] is refused
-/// ([`Refused::EmptyRoles`]), or with `allow_empty_roles` installed anyway,
-/// saying the empty roles. Returns the folder it went to and those roles,
-/// each with what it is for.
+/// for a role of [`REFUSE_EMPTY_ROLES`] is refused ([`Refused::EmptyRoles`]),
+/// or with `allow_empty_roles` installed anyway, saying the empty roles of
+/// both lists. Returns the folder it went to and those roles, each with what
+/// it is for.
 pub fn install_file_with(
     chosen: &Path,
     executable: &[u8; 32],
@@ -1446,10 +1490,10 @@ pub fn install_file_then(
 }
 
 /// [`install_file_then`], with `allow_empty_roles` (see [`install_file_with`]):
-/// a profile that names no shader for a role of [`LOAD_BEARING_ROLES`] is
+/// a profile that names no shader for a role of [`REFUSE_EMPTY_ROLES`] is
 /// refused ([`Refused::EmptyRoles`]) before anything is written, or with
-/// `allow_empty_roles` installed anyway and those roles said. Returns the
-/// folder it went to and the empty roles.
+/// `allow_empty_roles` installed anyway and the empty roles of both lists
+/// said. Returns the folder it went to and the empty roles.
 pub fn install_file_then_with(
     chosen: &Path,
     executable: &[u8; 32],
@@ -1460,21 +1504,10 @@ pub fn install_file_then_with(
     let text = read_text(chosen).map_err(|e| Refused::Unreadable(format!("{}: {e}", chosen.display())))?;
     let from = chosen.parent().unwrap_or(Path::new("."));
     let profile = Profile::parse_with(&text, from, executable, any_exe())?;
-    // A role the engine reads at run time that the profile leaves empty is
-    // said here rather than lost in a frame (the `face_shapes` lesson): the
-    // install refuses it, with nothing written, unless the user insists.
-    let empty = empty_load_bearing(&profile);
-    if !empty.is_empty() {
-        if !allow_empty_roles {
-            return Err(Refused::EmptyRoles(empty));
-        }
-        for (role, why) in &empty {
-            tracing::warn!(role, why = *why, "the title profile leaves this role the engine reads at run time empty: its feature is off");
-        }
-    }
     // Every table is found and hashed (never read whole) before anything is
     // written: a profile that cannot be installed whole is refused with the
-    // install that is there untouched.
+    // install that is there untouched. A broken table is said as a broken
+    // table, not as an empty role.
     let mut tables = Vec::new();
     for name in profile.table_names() {
         match profile.table_place_of(name) {
@@ -1485,6 +1518,19 @@ pub fn install_file_then_with(
             }
             Err(why) => return Err(why),
         }
+    }
+    // A role the engine reads at run time that the profile leaves empty is
+    // said here rather than lost in a frame (the `face_shapes` lesson). The
+    // refusal uses only `REFUSE_EMPTY_ROLES`: a report-only role is named
+    // with its cost and the install goes on.
+    let refused_roles = empty_refuse_roles(&profile);
+    let reported_roles = empty_report_only_roles(&profile);
+    if !refused_roles.is_empty() && !allow_empty_roles {
+        return Err(Refused::EmptyRoles { refused: refused_roles, reported: reported_roles });
+    }
+    let empty: Vec<(&'static str, &'static str)> = refused_roles.into_iter().chain(reported_roles).collect();
+    for (role, why) in &empty {
+        tracing::warn!(role, why = *why, "the title profile leaves this role the engine reads at run time empty: its feature is off");
     }
     if into.exists() && !into.is_dir() {
         return Err(Refused::Unreadable(format!("{}: there is a file, not a folder, where the profile is installed", into.display())));
@@ -2042,14 +2088,22 @@ blake3 = "{}"
         let incomplete = text.replacen("role = \"face_shapes\"", "role = \"not_a_role\"", 1);
         std::fs::write(&chosen, &incomplete).unwrap();
         let err = install_file(&chosen, &hash, &target).unwrap_err();
-        let empty = match &err {
-            Refused::EmptyRoles(empty) => empty,
+        let (refused, reported) = match &err {
+            Refused::EmptyRoles { refused, reported } => (refused, reported),
             other => panic!("{other:?}"),
         };
-        assert!(empty.iter().any(|&(role, why)| role == "face_shapes" && !why.is_empty()), "{err}");
-        assert!(!empty.iter().any(|&(role, _)| role == "bake"));
+        assert!(refused.iter().any(|&(role, why)| role == "face_shapes" && !why.is_empty()), "{err}");
+        assert!(!refused.iter().any(|&(role, _)| role == "bake"));
+        assert!(reported.is_empty(), "the fixture names both report-only roles: {reported:?}");
         assert!(err.to_string().contains("face_shapes"), "{err}");
+        assert!(!err.to_string().contains("lds_unbounded"), "a report-only role is not in the refusal: {err}");
         assert_eq!(std::fs::read(target.join(FILE)).unwrap(), installed);
+        // Table validation runs before the role check: the same profile with
+        // a damaged table is said as a damaged table, not as an empty role.
+        std::fs::write(dir.path().join("blocks.bin"), b"damaged").unwrap();
+        let broken = install_file(&chosen, &hash, &target).unwrap_err();
+        assert!(matches!(broken, Refused::Table(_)), "{broken:?}");
+        std::fs::write(dir.path().join("blocks.bin"), b"made-up table").unwrap();
         if default_switches() {
             match status(Some(&target), &hash) {
                 Status::Loaded(r) => assert_eq!(r.roles, LOAD_BEARING_ROLES.len(), "{r:?}"),
@@ -2067,6 +2121,40 @@ blake3 = "{}"
                 other => panic!("{other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn an_install_names_a_report_only_role_and_goes_on() {
+        let (dir, _, hash, text) = setup();
+        let chosen = dir.path().join(FILE);
+        // The two roles whose absence this title cannot fill: named with their
+        // cost, never a refusal (the old tree's switch was never set, and the
+        // other is read only with a switch nothing sets).
+        let without = text
+            .replacen("[[shader]]\nrole = \"lds_unbounded\"\nhash = \"0123456789abcde9\"\n", "", 1)
+            .replacen(
+                "[[shader]]\nrole = \"probe_ray_activation\"\nname_len = 28\nname_fnv = \"4a105f92c2a38ecc\"\n",
+                "",
+                1,
+            );
+        std::fs::write(&chosen, &without).unwrap();
+        let into = tempfile::tempdir().unwrap();
+        let target = into.path().join("profiles");
+        let (path, empty) = install_file_with(&chosen, &hash, &target, false).unwrap();
+        assert_eq!(path, target);
+        let named: Vec<&str> = empty.iter().map(|(role, _)| *role).collect();
+        assert_eq!(named, ["lds_unbounded", "probe_ray_activation"], "{empty:?}");
+        assert!(empty.iter().all(|(_, why)| !why.is_empty()));
+        if default_switches() {
+            match status(Some(&target), &hash) {
+                Status::Loaded(r) => assert_eq!(r.roles, LOAD_BEARING_ROLES.len() - 2, "{r:?}"),
+                other => panic!("{other:?}"),
+            }
+        }
+        // The old entry point installs it too: a report-only role is not a
+        // refusal.
+        let again = into.path().join("again");
+        assert_eq!(install_file(&chosen, &hash, &again).unwrap(), again);
     }
 
     #[test]
@@ -2329,6 +2417,35 @@ blake3 = "{}"
         let p = Profile::parse(&text, dir.path(), &hash).unwrap();
         assert_eq!(p.shaders("bake"), &[ShaderId::Hash(0x0123_4567_89ab_cdef)]);
         assert_eq!(p.shaders("shadow_rays"), &[ShaderId::Name { len: 9, fnv: 0x0123_4567_89ab_cdef }]);
+    }
+
+    /// The two lists name exactly the roles this build reads, in order: a role
+    /// moved between them, added or lost fails here rather than following the
+    /// constant into the count. The refusal uses the first list; both count
+    /// for `roles=<n>/<N>`.
+    #[test]
+    fn the_role_lists_name_exactly_the_roles_this_build_reads() {
+        let refuse: Vec<&str> = vec![
+            "bake",
+            "bake_geometry",
+            "face_shapes",
+            "interface_composite",
+            "scene_input",
+            "leave_out",
+            "rt_resolve",
+            "ambient.resolve",
+            "ambient.radiance",
+            "ambient.air",
+            "ambient.miss",
+            "water.leave_out",
+        ];
+        let report: Vec<&str> = vec!["lds_unbounded", "probe_ray_activation"];
+        let names = |list: &[(&'static str, &'static str)]| list.iter().map(|(role, _)| *role).collect::<Vec<_>>();
+        assert_eq!(names(REFUSE_EMPTY_ROLES), refuse);
+        assert_eq!(names(REPORT_ONLY_ROLES), report);
+        assert_eq!(names(LOAD_BEARING_ROLES), refuse.iter().chain(report.iter()).copied().collect::<Vec<_>>());
+        assert_eq!(LOAD_BEARING_ROLES.len(), REFUSE_EMPTY_ROLES.len() + REPORT_ONLY_ROLES.len());
+        assert!(LOAD_BEARING_ROLES.iter().all(|(_, why)| !why.is_empty()));
     }
 
     /// docs/title-profile-format.md's role table has one row per role, with
