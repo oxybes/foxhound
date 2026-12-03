@@ -15,6 +15,7 @@
 //! refusal is said once, with file names and hashes, never title words.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -793,52 +794,171 @@ impl Profile {
     /// profile is looked for; under its own name or a renamed copy of it (a
     /// browser's `bcpack-tables (1).bin`), which the hash tells apart.
     pub fn table(&self, name: &str) -> Result<Vec<u8>, Refused> {
-        let (file, hash) = self.tables.get(name).ok_or_else(|| Refused::Missing(format!("table {name}")))?;
-        table_file(&self.table_dirs, file, hash).map(|(_, bytes)| bytes).map_err(|why| Refused::Table(format!("{name}: {why}")))
+        let (path, len) = self.table_place_of(name)?;
+        read_table(&path, len).map_err(|why| Refused::Table(format!("{name}: {why}")))
     }
 
-    /// Where table `name`'s file was found ([`Profile::table`]).
+    /// Table `name`'s bytes, refusing a file whose size is not `size` before
+    /// it is read: a table kind has one size (the BCPack table file's
+    /// `TABLES_SIZE`), so a file of another size is damaged or not one, and
+    /// reading it whole to find that out is what an oversized stray file
+    /// costs.
+    pub fn table_exact(&self, name: &str, size: u64) -> Result<Vec<u8>, Refused> {
+        let (path, len) = self.table_place_of(name)?;
+        if len != size {
+            return Err(Refused::Table(format!(
+                "{name}: {} is {len} bytes where a table file of this kind is {size}",
+                path.display()
+            )));
+        }
+        read_table(&path, len).map_err(|why| Refused::Table(format!("{name}: {why}")))
+    }
+
+    /// Where table `name`'s file was found ([`Profile::table`]). The file is
+    /// read to check its hash (streamed, not held whole) and its size comes
+    /// from the metadata; only the path is handed back.
     pub fn table_path(&self, name: &str) -> Option<PathBuf> {
-        let (file, hash) = self.tables.get(name)?;
-        table_file(&self.table_dirs, file, hash).ok().map(|(path, _)| path)
+        self.table_place_of(name).ok().map(|(path, _)| path)
+    }
+
+    /// Table `name`'s file found and hashed, its path and size: what its
+    /// readers need before any of its bytes are read.
+    fn table_place_of(&self, name: &str) -> Result<(PathBuf, u64), Refused> {
+        let (file, hash) = self.tables.get(name).ok_or_else(|| Refused::Missing(format!("table {name}")))?;
+        table_place(&self.table_dirs, file, hash).map_err(|why| Refused::Table(format!("{name}: {why}")))
     }
 }
 
+/// The largest a table file may be, in bytes (256 MiB): the title's own
+/// `pipelines` list takes about 50 MB, so a file much bigger than this is not
+/// this title's table. The size is read from the file's metadata before the
+/// file is read, so a stray multi-GB `bcpack*.bin` beside the executable (or
+/// an oversized `pipelines` table) is refused instead of allocated at start.
+pub const MAX_TABLE_SIZE: u64 = 256 << 20;
+
+/// A file's size, `None` if it is not there; a folder or anything else that
+/// is not a plain file is refused, and so is one over [`MAX_TABLE_SIZE`]. All
+/// of it comes from the metadata: no table file is opened to find out.
+fn table_size(path: &Path) -> Result<Option<u64>, String> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    if !meta.is_file() {
+        return Err(format!("{} is not a plain file", path.display()));
+    }
+    let len = meta.len();
+    if len > MAX_TABLE_SIZE {
+        return Err(format!("{} is {len} bytes, more than the {MAX_TABLE_SIZE} a table file may be", path.display()));
+    }
+    Ok(Some(len))
+}
+
+/// A file's BLAKE3 hash, read in chunks (a table file may be tens of MB and
+/// is not read whole just to be checked).
+fn hash_of(path: &Path) -> Result<[u8; 32], String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(file).map_err(|e| e.to_string())?;
+    Ok(*hasher.finalize().as_bytes())
+}
+
+/// One word for why a table was refused, for the launcher's line
+/// (`tables=missing:pipelines(over-cap)`): the messages [`table_size`],
+/// [`hash_of`] and [`table_place`] give are what it reads. `None` for a file
+/// that is simply not there.
+fn why_word(why: &str) -> Option<&'static str> {
+    if why.contains("more than the") {
+        Some("over-cap")
+    } else if why.contains("is not a plain file") {
+        Some("not-a-file")
+    } else if why.contains("does not hash") {
+        Some("differs")
+    } else if why.contains("is not beside the profile") || why.contains("is not there") {
+        None
+    } else {
+        Some("unreadable")
+    }
+}
+
+/// Whether `path` is the table whose hash is `hash`: its size from the
+/// metadata first (a file over [`MAX_TABLE_SIZE`] is refused before it is
+/// read), then its hash streamed. `None` if it is not: the reason it was
+/// passed by is kept in `passed_by` (a folder under the name, a file over
+/// the cap, one that cannot be read), a file that hashes otherwise in
+/// `differs`. One bad candidate is not the end of the search.
+fn look(
+    path: PathBuf,
+    hash: &[u8; 32],
+    differs: &mut Option<PathBuf>,
+    passed_by: &mut Option<(PathBuf, String)>,
+) -> Option<(PathBuf, u64)> {
+    match table_size(&path) {
+        Ok(Some(len)) => match hash_of(&path) {
+            Ok(seen) if seen == *hash => return Some((path, len)),
+            Ok(_) => {
+                differs.get_or_insert(path);
+            }
+            Err(why) => {
+                passed_by.get_or_insert((path, why));
+            }
+        },
+        Ok(None) => {}
+        Err(why) => {
+            passed_by.get_or_insert((path, why));
+        }
+    }
+    None
+}
+
 /// The first file in `dirs` that is `file` or a renamed copy of it (its stem
-/// and extension, anything between: `name (1).bin`) and hashes to `hash`.
-fn table_file(dirs: &[PathBuf], file: &str, hash: &[u8; 32]) -> Result<(PathBuf, Vec<u8>), String> {
+/// and extension, anything between: `name (1).bin`) and hashes to `hash`: its
+/// path and the size its metadata gave (the hash is streamed, the file is not
+/// read whole). A candidate that cannot be one (a folder under the name, a
+/// file over the cap, one that cannot be read) is passed by and the search
+/// goes on; if none is found, what was passed by is said.
+fn table_place(dirs: &[PathBuf], file: &str, hash: &[u8; 32]) -> Result<(PathBuf, u64), String> {
     let lower = file.to_ascii_lowercase();
     let (stem, ext) = lower.rsplit_once('.').map_or((lower.as_str(), ""), |(s, e)| (s, e));
     let mut differs = None;
+    let mut passed_by = None;
     for dir in dirs {
-        let exact = dir.join(file);
-        match std::fs::read(&exact) {
-            Ok(bytes) if blake3::hash(&bytes).as_bytes() == hash => return Ok((exact, bytes)),
-            Ok(_) => {
-                differs.get_or_insert(exact);
-            }
-            Err(_) => {}
+        if let Some(found) = look(dir.join(file), hash, &mut differs, &mut passed_by) {
+            return Ok(found);
         }
         for path in files_in(dir) {
             let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
             if name == lower || !name.starts_with(stem) || !name.ends_with(&format!(".{ext}")) {
                 continue;
             }
-            if let Ok(bytes) = std::fs::read(&path)
-                && blake3::hash(&bytes).as_bytes() == hash
-            {
-                return Ok((path, bytes));
+            if let Some(found) = look(path, hash, &mut differs, &mut passed_by) {
+                return Ok(found);
             }
         }
     }
-    Err(match (differs, dirs.first()) {
-        (Some(path), _) => format!(
+    Err(match (differs, passed_by, dirs.first()) {
+        (Some(path), _, _) => format!(
             "{} does not hash as the profile says: it is damaged or from another download (unpack the profile's archive again)",
             path.display()
         ),
-        (None, Some(dir)) => format!("the file {file} is not beside the profile ({}): keep the profile and {file} together", dir.display()),
-        (None, None) => format!("the file {file} is not there"),
+        (None, Some((path, why)), _) => format!("{}: {why}", path.display()),
+        (None, None, Some(dir)) => format!("the file {file} is not beside the profile ({}): keep the profile and {file} together", dir.display()),
+        (None, None, None) => format!("the file {file} is not there"),
     })
+}
+
+/// A table file's bytes, read at most [`MAX_TABLE_SIZE`] of them: a file that
+/// grew after its metadata was read (or a stream with no size) stops the read
+/// at the cap instead of allocating what it claims.
+fn read_table(path: &Path, len: u64) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::with_capacity(len.min(MAX_TABLE_SIZE) as usize);
+    file.take(MAX_TABLE_SIZE + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_TABLE_SIZE {
+        return Err(format!("{} is more than the {MAX_TABLE_SIZE} bytes a table file may be", path.display()));
+    }
+    Ok(bytes)
 }
 
 /// The files (not folders) in `dir`, by name; none if it cannot be listed.
@@ -910,6 +1030,19 @@ pub fn installed_place(executable: &[u8; 32]) -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("foxhound").join("profiles").join(hex_of(executable)))
 }
 
+/// Whether `path` is a folder an install is in the middle of:
+/// `<name>.new-<pid>` (written, not swapped in yet) or `<name>.old-<pid>`
+/// (the install being replaced), as [`beside`] names them. [`places`] walks
+/// one level of the folders its roots hold, and `install_file` is public, so
+/// an install into a folder beside the executable or the launcher would
+/// otherwise put half a profile among the places looked in.
+fn mid_install(path: &Path) -> bool {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) else { return false };
+    [".new-", ".old-"].iter().any(|step| {
+        name.rsplit_once(step).is_some_and(|(_, pid)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
 /// Where a profile for the executable hashing to `executable` is looked for,
 /// in order:
 /// 1. `VICTORY_TITLE_PROFILE_DIR`;
@@ -948,7 +1081,9 @@ pub fn places(exe_dir: Option<&Path>, executable: &[u8; 32]) -> Vec<PathBuf> {
     }
     for root in &roots {
         for sub in folders_in(root) {
-            push(sub);
+            if !mid_install(&sub) {
+                push(sub);
+            }
         }
     }
     out
@@ -1091,8 +1226,11 @@ pub struct Report {
     pub groups: Vec<String>,
     /// The tables it names.
     pub tables: Vec<String>,
-    /// Tables whose file is not there or does not hash as said: name and file.
-    pub missing_tables: Vec<(String, String)>,
+    /// Tables whose file is not there, does not hash as said, is not a plain
+    /// file or is over the cap: name, file, and one word for why when it is
+    /// more than "not there" (`None`), for the launcher's line
+    /// (`tables=missing:pipelines(over-cap)`).
+    pub missing_tables: Vec<(String, String, Option<&'static str>)>,
     /// How many of the engine's roles ([`ROLES`], a family counting once) it
     /// names shaders for, and how many shaders in all.
     pub roles: usize,
@@ -1123,8 +1261,14 @@ pub fn status(exe_dir: Option<&Path>, executable: &[u8; 32]) -> Status {
             let missing_tables = p
                 .table_names()
                 .into_iter()
-                .filter(|name| p.table(name).is_err())
-                .map(|name| (name.to_string(), p.tables[name].0.clone()))
+                .filter_map(|name| {
+                    let file = p.tables[name].0.clone();
+                    match p.table_place_of(name) {
+                        Ok(_) => None,
+                        Err(Refused::Missing(_)) => Some((name.to_string(), file, None)),
+                        Err(why) => Some((name.to_string(), file, why_word(&why.to_string()))),
+                    }
+                })
                 .collect();
             Status::Loaded(Report {
                 file: p.file.clone(),
@@ -1151,20 +1295,52 @@ pub const OPTIONAL_TABLES: &[&str] = &["pipelines"];
 
 /// Installs the profile at `chosen` (a profile file) for `executable`: it is
 /// read and checked first (a malformed profile, or a table file not beside
-/// it, is refused and nothing is copied; one for another copy of the
+/// it, is refused and nothing is written; one for another copy of the
 /// executable only with `VICTORY_PROFILE_ANY_EXE` on), then it and its table
 /// files are copied into `into` ([`installed_place`]) under the names the
 /// profile gives, whatever names they had. An [optional table](OPTIONAL_TABLES)
 /// whose file is missing or does not hash is left out with a warning. The
 /// folder it went to.
+///
+/// The install swaps folders: everything is written to `<into>.new-<pid>`
+/// beside the folder, the folder that was there is renamed to
+/// `<into>.old-<pid>`, the new one renamed into its place, and the old one
+/// deleted. A run that starts meanwhile reads the old install whole or the
+/// new one whole, never one download's `profile.toml` beside another's
+/// tables. There is a window between the two renames when `into` does not
+/// exist: a run that looks in it finds no profile and runs without one (the
+/// next start finds the new install). A failure before the swap removes
+/// `<into>.new-<pid>` and leaves the install that was there. A failure of
+/// the swap itself leaves the previous folder beside the target as
+/// `<into>.old-<pid>` when it cannot be renamed back, and the next install
+/// removes it.
 pub fn install_file(chosen: &Path, executable: &[u8; 32], into: &Path) -> Result<PathBuf, Refused> {
+    install_file_then(chosen, executable, into, |_, _| Ok(()))
+}
+
+/// [`install_file`], with `fill` called on the new folder (and the profile's
+/// text) once the profile and its tables are written there and before the
+/// swap: a process that installs a file the profile does not name (the
+/// launcher's BCPack table file beside a profile that does not name one)
+/// writes it there, so that the swap puts it in place with the rest. A
+/// failure in `fill` removes the new folder and leaves the old install as it
+/// was.
+pub fn install_file_then(
+    chosen: &Path,
+    executable: &[u8; 32],
+    into: &Path,
+    fill: impl FnOnce(&Path, &str) -> Result<(), Refused>,
+) -> Result<PathBuf, Refused> {
     let text = read_text(chosen).map_err(|e| Refused::Unreadable(format!("{}: {e}", chosen.display())))?;
     let from = chosen.parent().unwrap_or(Path::new("."));
     let profile = Profile::parse_with(&text, from, executable, any_exe())?;
+    // Every table is found and hashed (never read whole) before anything is
+    // written: a profile that cannot be installed whole is refused with the
+    // install that is there untouched.
     let mut tables = Vec::new();
     for name in profile.table_names() {
-        match profile.table(name) {
-            Ok(bytes) => tables.push((profile.tables[name].0.clone(), bytes)),
+        match profile.table_place_of(name) {
+            Ok((path, len)) => tables.push((profile.tables[name].0.clone(), profile.tables[name].1, path, len)),
             Err(why) if OPTIONAL_TABLES.contains(&name) => {
                 tracing::warn!("{why}; the profile is installed without it");
                 println!("title profile table left out: {why}");
@@ -1172,12 +1348,136 @@ pub fn install_file(chosen: &Path, executable: &[u8; 32], into: &Path) -> Result
             Err(why) => return Err(why),
         }
     }
-    std::fs::create_dir_all(into).map_err(|e| Refused::Unreadable(format!("{}: {e}", into.display())))?;
-    for (file, bytes) in tables {
-        std::fs::write(into.join(&file), bytes).map_err(|e| Refused::Table(format!("{file}: {e}")))?;
+    if into.exists() && !into.is_dir() {
+        return Err(Refused::Unreadable(format!("{}: there is a file, not a folder, where the profile is installed", into.display())));
     }
-    std::fs::write(into.join(FILE), text).map_err(|e| Refused::Unreadable(format!("{}: {e}", into.display())))?;
+    if let Some(parent) = into.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| Refused::Unreadable(format!("{}: {e}", parent.display())))?;
+    }
+    // Folders another process left beside the target (it was killed before
+    // the swap, or between the two renames): dead weight, and this process's
+    // own steps are not among them. One line per folder removed.
+    for leftover in install_leftovers(into) {
+        match std::fs::remove_dir_all(&leftover) {
+            Ok(()) => tracing::info!(path = %leftover.display(), "a folder an earlier install left beside the profile was removed"),
+            Err(e) => tracing::warn!(path = %leftover.display(), "a folder an earlier install left beside the profile could not be removed: {e}"),
+        }
+    }
+    let staged = beside(into, "new");
+    // A folder left by an install of this same process id that was killed
+    // before the swap holds no profile.toml (it is written last), so it is
+    // cleared rather than added to.
+    let _ = std::fs::remove_dir_all(&staged);
+    std::fs::create_dir(&staged).map_err(|e| Refused::Unreadable(format!("{}: {e}", staged.display())))?;
+    let written = (|| -> Result<(), Refused> {
+        for (file, expected, source, len) in &tables {
+            // Copied by the OS, not held whole: the hash was checked when the
+            // profile was, and the copy is what the profile names from now on.
+            let staged_file = staged.join(file);
+            std::fs::copy(source, &staged_file).map_err(|e| Refused::Table(format!("{file}: {e}")))?;
+            let copied = std::fs::metadata(&staged_file).map_err(|e| Refused::Table(format!("{file}: {e}")))?;
+            if copied.len() != *len {
+                return Err(Refused::Table(format!("{file}: {} bytes were copied where the file had {len}", copied.len())));
+            }
+            // The hash was taken from the file before the copy: one of the
+            // same size may have replaced it between then and now, so the
+            // copy itself is hashed before it is installed. What is put in
+            // place is what the profile names, not what was there a moment
+            // ago.
+            if hash_of(&staged_file).map_err(|why| Refused::Table(format!("{file}: {why}")))? != *expected {
+                return Err(Refused::Table(format!(
+                    "{file}: the copy does not hash as the profile says: the file changed while it was installed"
+                )));
+            }
+        }
+        // The profile.toml last: the new folder is not a profile until every
+        // table is in it, which a reader looking into it would need.
+        std::fs::write(staged.join(FILE), &text).map_err(|e| Refused::Unreadable(format!("{}: {e}", staged.display())))?;
+        fill(&staged, &text)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(e);
+    }
+    let previous = beside(into, "old");
+    // An `.old-<pid>` from an install of this same process id that was killed
+    // between the two renames is older than what is about to be installed.
+    let _ = std::fs::remove_dir_all(&previous);
+    let put_aside = into.exists();
+    if put_aside
+        && let Err(e) = std::fs::rename(into, &previous)
+    {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(Refused::Unreadable(format!("{}: {e}", into.display())));
+    }
+    if let Err(e) = std::fs::rename(&staged, into) {
+        let _ = std::fs::remove_dir_all(&staged);
+        if !put_aside {
+            return Err(Refused::Unreadable(format!("{}: {e}", into.display())));
+        }
+        // The new folder could not be put in place and `into` is gone: the
+        // previous install is renamed back, once and then once more, so that
+        // the target is absent for as short a time as the swap needs. If it
+        // cannot be, the error says where it is; a folder left beside the
+        // target is not a profile (`mid_install`) and is cleared by the next
+        // install.
+        let mut back = std::fs::rename(&previous, into);
+        if back.is_err() {
+            back = std::fs::rename(&previous, into);
+        }
+        if let Err(back) = back {
+            return Err(Refused::Unreadable(format!(
+                "{}: {e}; the previous install could not be put back from {} ({back}): it is there, and the next install removes it",
+                into.display(),
+                previous.display()
+            )));
+        }
+        return Err(Refused::Unreadable(format!("{}: {e}", into.display())));
+    }
+    if put_aside && let Err(e) = std::fs::remove_dir_all(&previous) {
+        // The new install is in place and whole; an old folder beside it is
+        // dead weight (no search names it) and is cleared by the next install.
+        tracing::warn!(path = %previous.display(), "the previous install could not be removed: {e}");
+    }
     Ok(into.to_path_buf())
+}
+
+/// A sibling of `into` for a step of the install: `<into>.new-<pid>` (the
+/// profile being written) or `<into>.old-<pid>` (the one it replaces). A
+/// sibling lies on the same volume, so renaming it into place does not copy
+/// and cannot leave half a folder in the target — but the swap is two
+/// renames, not one: between them `into` does not exist. Such a folder is
+/// not a place a profile is looked for in ([`places`] names `into` exactly
+/// and skips these names one level down, [`mid_install`]).
+fn beside(into: &Path, what: &str) -> PathBuf {
+    let mut name = into.as_os_str().to_os_string();
+    name.push(format!(".{what}-{}", std::process::id()));
+    PathBuf::from(name)
+}
+
+/// The `<into>.new-*` and `<into>.old-*` folders beside `into` that this
+/// process is not using: what an install of another process left when it was
+/// killed (before the swap, or between the two renames). Only siblings whose
+/// name starts with the target's are listed; nothing else beside it is
+/// touched.
+fn install_leftovers(into: &Path) -> Vec<PathBuf> {
+    let Some(parent) = into.parent() else { return Vec::new() };
+    let Some(name) = into.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) else { return Vec::new() };
+    let prefix = format!("{name}.");
+    let own = [format!(".new-{}", std::process::id()), format!(".old-{}", std::process::id())];
+    let mut out: Vec<PathBuf> = std::fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .filter(|p| {
+            let full = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            full.strip_prefix(&prefix).is_some_and(|rest| !own.iter().any(|o| o == rest)) && mid_install(p)
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 /// The run's profile, if one was found.
@@ -1302,6 +1602,23 @@ blake3 = "{}"
         std::fs::remove_file(dir.path().join("blocks.bin")).unwrap();
         assert!(matches!(p.table("blocks"), Err(Refused::Table(_))));
         assert!(matches!(p.table("absent"), Err(Refused::Missing(_))));
+    }
+
+    #[test]
+    fn a_table_file_that_is_not_plain_is_passed_by_and_the_search_goes_on() {
+        let (dir, _, hash, text) = setup();
+        let p = Profile::parse(&text, dir.path(), &hash).unwrap();
+        std::fs::remove_file(dir.path().join("blocks.bin")).unwrap();
+        std::fs::create_dir(dir.path().join("blocks.bin")).unwrap();
+        // A folder where the table file should be: the search goes on and
+        // finds the copy under another name (the same hash).
+        std::fs::write(dir.path().join("blocks (1).bin"), b"made-up table").unwrap();
+        assert_eq!(p.table("blocks").unwrap(), b"made-up table");
+        std::fs::remove_file(dir.path().join("blocks (1).bin")).unwrap();
+        // Nothing loads: the reason that candidate was passed by is said,
+        // not a bare "the file is not there".
+        let why = p.table("blocks").unwrap_err().to_string();
+        assert!(why.contains("blocks.bin") && why.contains("not a plain file"), "{why}");
     }
 
     #[test]
@@ -1447,6 +1764,160 @@ blake3 = "{}"
     }
 
     #[test]
+    fn an_install_that_fails_leaves_the_previous_one_whole() {
+        let (dir, _, hash, text) = setup();
+        let chosen = dir.path().join(FILE);
+        std::fs::write(&chosen, &text).unwrap();
+        let into = tempfile::tempdir().unwrap();
+        let target = into.path().join("profiles");
+        install_file(&chosen, &hash, &target).unwrap();
+        let table = std::fs::read(target.join("blocks.bin")).unwrap();
+        // The next download's table is damaged: its install is refused, and
+        // the install that is there is still whole (not its profile.toml
+        // beside a half-written table, and no half-written folder beside it).
+        std::fs::write(dir.path().join("blocks.bin"), b"another download's bytes").unwrap();
+        let err = install_file(&chosen, &hash, &target).unwrap_err();
+        assert!(err.to_string().contains("blocks.bin"), "{err}");
+        assert_eq!(std::fs::read(target.join("blocks.bin")).unwrap(), table);
+        let names: Vec<String> =
+            std::fs::read_dir(into.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["profiles"], "{names:?}");
+        if default_switches() {
+            match status(Some(&target), &hash) {
+                Status::Loaded(r) => assert!(r.missing_tables.is_empty() && same_place(&r.file, &target.join(FILE)), "{r:?}"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_fill_that_fails_leaves_the_previous_install_whole() {
+        let (dir, _, hash, text) = setup();
+        let chosen = dir.path().join(FILE);
+        std::fs::write(&chosen, &text).unwrap();
+        let into = tempfile::tempdir().unwrap();
+        let target = into.path().join("profiles");
+        install_file(&chosen, &hash, &target).unwrap();
+        let table = std::fs::read(target.join("blocks.bin")).unwrap();
+        // The launcher's own step (the BCPack table file it adds) fails after
+        // the profile and its tables are staged: the stage is removed, the
+        // install that is there is still whole, and nothing `.new-` is left.
+        let err =
+            install_file_then(&chosen, &hash, &target, |_, _| Err(Refused::Table("bcpack: no table file".into()))).unwrap_err();
+        assert!(err.to_string().contains("bcpack"), "{err}");
+        assert_eq!(std::fs::read(target.join("blocks.bin")).unwrap(), table);
+        let names: Vec<String> =
+            std::fs::read_dir(into.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["profiles"], "{names:?}");
+        if default_switches() {
+            match status(Some(&target), &hash) {
+                Status::Loaded(r) => assert!(r.missing_tables.is_empty() && same_place(&r.file, &target.join(FILE)), "{r:?}"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_install_clears_folders_another_process_left_beside_the_target() {
+        let (dir, _, hash, text) = setup();
+        let chosen = dir.path().join(FILE);
+        std::fs::write(&chosen, &text).unwrap();
+        let into = tempfile::tempdir().unwrap();
+        let target = into.path().join("profiles");
+        // What an install of another process left when it was killed: one
+        // folder staged before the swap and one set aside by the swap. Both
+        // hold a profile, which is why the next install removes them.
+        for what in ["new-999999", "old-999999"] {
+            let leftover = into.path().join(format!("profiles.{what}"));
+            std::fs::create_dir(&leftover).unwrap();
+            std::fs::write(leftover.join(FILE), "half an install").unwrap();
+        }
+        // Anything else beside the target is not an install's and stays.
+        std::fs::create_dir(into.path().join("notes")).unwrap();
+        install_file(&chosen, &hash, &target).unwrap();
+        let names: Vec<String> =
+            std::fs::read_dir(into.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["notes", "profiles"], "{names:?}");
+        if default_switches() {
+            match status(Some(&target), &hash) {
+                Status::Loaded(r) => assert!(r.missing_tables.is_empty() && same_place(&r.file, &target.join(FILE)), "{r:?}"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_file_over_the_cap_is_refused_before_it_is_read() {
+        let (dir, _, hash, text) = setup();
+        // A sparse file one byte over the cap: cheap to make, and its size
+        // alone is what refuses it (nothing reads it).
+        let big = dir.path().join("pipelines.bin");
+        std::fs::File::create(&big).unwrap().set_len(MAX_TABLE_SIZE + 1).unwrap();
+        let text = format!("{text}[[table]]\nname = \"pipelines\"\nfile = \"pipelines.bin\"\nblake3 = \"{}\"\n", hex_of(&[0u8; 32]));
+        let chosen = dir.path().join(FILE);
+        std::fs::write(&chosen, &text).unwrap();
+        let p = Profile::parse(&text, dir.path(), &hash).unwrap();
+        let why = p.table("pipelines").unwrap_err().to_string();
+        assert!(why.contains("more than") && why.contains(&MAX_TABLE_SIZE.to_string()), "{why}");
+        // The status says the table is missing and why, not just that it is
+        // missing: the launcher's line has `tables=missing:pipelines(over-cap)`.
+        if default_switches() {
+            match status(Some(dir.path()), &hash) {
+                Status::Loaded(r) => assert_eq!(
+                    r.missing_tables,
+                    [("pipelines".to_string(), "pipelines.bin".to_string(), Some("over-cap"))]
+                ),
+                other => panic!("{other:?}"),
+            }
+        }
+        // An optional table that big is left out, as one that is missing is.
+        let into = tempfile::tempdir().unwrap();
+        let target = into.path().join("profiles");
+        install_file(&chosen, &hash, &target).unwrap();
+        assert!(target.join(FILE).exists() && target.join("blocks.bin").exists() && !target.join("pipelines.bin").exists());
+        // A required one that big refuses the install, before it is written.
+        // (The old file is removed, not renamed: a renamed copy beside the
+        // profile hashes right and is found — one bad candidate does not end
+        // the search.)
+        std::fs::remove_file(dir.path().join("blocks.bin")).unwrap();
+        std::fs::File::create(dir.path().join("blocks.bin")).unwrap().set_len(MAX_TABLE_SIZE + 1).unwrap();
+        let other = into.path().join("other");
+        let err = install_file(&chosen, &hash, &other).unwrap_err();
+        assert!(err.to_string().contains("more than"), "{err}");
+        assert!(!other.exists());
+    }
+
+    #[test]
+    fn an_install_loads_its_tables_and_replaces_an_earlier_one() {
+        let (dir, _, hash, text) = setup();
+        let chosen = dir.path().join(FILE);
+        std::fs::write(&chosen, &text).unwrap();
+        let into = tempfile::tempdir().unwrap();
+        let target = into.path().join("profiles");
+        install_file(&chosen, &hash, &target).unwrap();
+        // A second download with another table: the folder is swapped whole,
+        // and what it now holds is what a status reads.
+        let second = b"the second download's table";
+        std::fs::write(dir.path().join("blocks.bin"), second).unwrap();
+        let text = text.replace(&hex_of(blake3::hash(b"made-up table").as_bytes()), &hex_of(blake3::hash(second).as_bytes()));
+        std::fs::write(&chosen, &text).unwrap();
+        install_file(&chosen, &hash, &target).unwrap();
+        assert_eq!(std::fs::read(target.join("blocks.bin")).unwrap(), second);
+        let names: Vec<String> =
+            std::fs::read_dir(into.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["profiles"], "{names:?}");
+        if default_switches() {
+            match status(Some(&target), &hash) {
+                Status::Loaded(r) => {
+                    assert!(r.missing_tables.is_empty(), "{r:?}");
+                    assert_eq!(r.tables, ["blocks"]);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn a_profile_for_another_copy_keeps_its_roles_and_tables_but_not_its_groups() {
         let (dir, _, _, text) = setup();
         let other = [7u8; 32];
@@ -1456,6 +1927,22 @@ blake3 = "{}"
         assert!(p.plays(ShaderId::Hash(0x0123_4567_89ab_cdef), "bake"));
         assert_eq!(p.table("blocks").unwrap(), b"made-up table");
         assert!(matches!(Profile::parse_with(&text, dir.path(), &other, false), Err(Refused::Image { .. })));
+    }
+
+    #[test]
+    fn install_steps_are_not_places_a_profile_is_looked_for_in() {
+        assert!(mid_install(Path::new("profiles.new-1234")));
+        assert!(mid_install(Path::new("C:\\x\\0badc0de.new-42")));
+        assert!(mid_install(Path::new("0badc0de.old-0")));
+        // A folder named like one but without a pid is someone else's name.
+        assert!(!mid_install(Path::new("profiles.old")));
+        assert!(!mid_install(Path::new("my.new-folder")));
+        assert!(!mid_install(Path::new("profiles")));
+        // The walk of places skips one beside the executable.
+        let dir = tempfile::tempdir().unwrap();
+        let step = dir.path().join("profiles.new-1234");
+        std::fs::create_dir(&step).unwrap();
+        assert!(!places(Some(dir.path()), &[7u8; 32]).iter().any(|p| same_place(p, &step)));
     }
 
     #[test]
@@ -1494,7 +1981,7 @@ blake3 = "{}"
             return;
         }
         match status(Some(dir.path()), &hash) {
-            Status::Loaded(r) => assert_eq!(r.missing_tables, [("blocks".to_string(), "blocks.bin".to_string())]),
+            Status::Loaded(r) => assert_eq!(r.missing_tables, [("blocks".to_string(), "blocks.bin".to_string(), None)]),
             other => panic!("{other:?}"),
         }
     }

@@ -8,7 +8,11 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use victory_formats::bcpack::TABLES_SIZE;
 use victory_profile::{Profile, Status};
+
+/// The name a BCPack table file is looked for under ([`find_bcpack`]).
+const BCPACK_FILE: &str = "bcpack-tables.bin";
 
 /// The title's executable and the BLAKE3 hash of its file, once [`load`]
 /// (or [`profile_for`]) has hashed it: the BCPack search and the processes
@@ -147,6 +151,23 @@ fn usable(bytes: &[u8]) -> Result<(), String> {
     victory_formats::bcpack::Tables::parse(bytes).map(drop).map_err(|e| e.to_string())
 }
 
+/// A BCPack table file's bytes. Its size is read from the metadata first and
+/// must be exactly the one size every BCPack table file has, so a stray or
+/// half-written `bcpack*.bin` beside the executable is refused here, not read
+/// (and allocated) whole to be parsed. What is read is still parsed: a file of
+/// the right size can be damaged.
+fn bcpack_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a plain file", path.display()));
+    }
+    if meta.len() != TABLES_SIZE as u64 {
+        return Err(format!("{} is {} bytes where a BCPack table file is {TABLES_SIZE}", path.display(), meta.len()));
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    usable(&bytes).map(|()| bytes)
+}
+
 /// The `bcpack*.bin` files in `dir`, by name.
 fn bcpack_files(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
@@ -176,7 +197,7 @@ fn find_bcpack(profile: Option<&Profile>, exe_dir: Option<&Path>, hash: &[u8; 32
         return Err("no BCPack table file looked for (VICTORY_TITLE_PROFILE=off)".into());
     }
     if let Some(path) = std::env::var_os("VICTORY_BCPACK_TABLES").map(PathBuf::from) {
-        match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| usable(&b).map(|()| b)) {
+        match bcpack_bytes(&path) {
             Ok(bytes) => return Ok((bytes, format!("{} (VICTORY_BCPACK_TABLES)", path.display()))),
             Err(e) => eprintln!("BCPack: the table file VICTORY_BCPACK_TABLES names, {}, is not usable ({e}): looked for elsewhere", path.display()),
         }
@@ -184,7 +205,7 @@ fn find_bcpack(profile: Option<&Profile>, exe_dir: Option<&Path>, hash: &[u8; 32
     if let Some(p) = profile
         && p.table_entry("bcpack").is_some()
     {
-        match p.table("bcpack").map_err(|e| e.to_string()).and_then(|b| usable(&b).map(|()| b)) {
+        match p.table_exact("bcpack", TABLES_SIZE as u64).map_err(|e| e.to_string()).and_then(|b| usable(&b).map(|()| b)) {
             Ok(bytes) => {
                 let from = p.table_path("bcpack").map_or_else(String::new, |f| f.display().to_string());
                 return Ok((bytes, format!("{from} (title profile)")));
@@ -194,7 +215,7 @@ fn find_bcpack(profile: Option<&Profile>, exe_dir: Option<&Path>, hash: &[u8; 32
     }
     for dir in victory_profile::places(exe_dir, hash) {
         for path in bcpack_files(&dir) {
-            match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| usable(&b).map(|()| b)) {
+            match bcpack_bytes(&path) {
                 Ok(bytes) => return Ok((bytes, path.display().to_string())),
                 Err(e) => eprintln!("BCPack: {} is named as a table file but is not one ({e}): passed by", path.display()),
             }
@@ -250,8 +271,9 @@ fn roles_of(report: &victory_profile::Report) -> (usize, usize) {
 
 /// The one-line answer for the launcher (it takes the line that starts with
 /// `PROFILE `):
-/// - `PROFILE loaded <folder> | groups=<a,b> | tables=ok|missing:<name,..> | roles=<n>/<N> | bcpack=ok|missing | file=<profile file>`
-///   (the launcher stamps its shader stage with the file's contents),
+/// - `PROFILE loaded <folder> | groups=<a,b> | tables=ok|missing:<name>[(<why>),..] | roles=<n>/<N> | bcpack=ok|missing | file=<profile file>`
+///   (`<why>` is `over-cap`, `not-a-file`, `differs` or `unreadable`; the
+///   launcher stamps its shader stage with the file's contents),
 ///   then ` | exe=differs` for a profile of another copy of the executable
 ///   (its patch groups are not used) and ` | others=<files>` for copies not used;
 /// - `PROFILE not-loaded | searched=<folder>;<folder>;.. | bcpack=ok|missing`;
@@ -265,9 +287,14 @@ pub(crate) fn status_line(exe: &Path, hash: &[u8; 32]) -> String {
             let tables = if r.missing_tables.is_empty() {
                 "ok".to_string()
             } else {
-                format!("missing:{}", r.missing_tables.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(","))
+                let named: Vec<String> = r
+                    .missing_tables
+                    .iter()
+                    .map(|(name, _, why)| why.map_or_else(|| name.clone(), |why| format!("{name}({why})")))
+                    .collect();
+                format!("missing:{}", named.join(","))
             };
-            let profile_bcpack = r.tables.iter().any(|t| t == "bcpack") && !r.missing_tables.iter().any(|(t, _)| t == "bcpack");
+            let profile_bcpack = r.tables.iter().any(|t| t == "bcpack") && !r.missing_tables.iter().any(|(t, _, _)| t == "bcpack");
             let (n, of) = roles_of(&r);
             let mut line = format!(
                 "PROFILE loaded {} | groups={} | tables={tables} | roles={n}/{of} | bcpack={} | file={}",
@@ -336,24 +363,29 @@ fn picked_profile(chosen: &Path) -> PathBuf {
 /// Installs the profile `chosen` for the executable hashing to `hash`, with
 /// a BCPack table file beside it that the profile does not name (copied as
 /// `bcpack-tables.bin`).
+///
+/// Both go into the same new folder before it is swapped into place (see
+/// [`victory_profile::install_file_then`]): the previous order wrote the
+/// profile first and this file after, so a run could find one download's
+/// profile beside another's table.
 fn install(chosen: &Path, hash: &[u8; 32]) -> Result<PathBuf, String> {
     let into = victory_profile::installed_place(hash).ok_or("LOCALAPPDATA is not set")?;
     let chosen = picked_profile(chosen);
-    let dir = victory_profile::install_file(&chosen, hash, &into).map_err(|e| e.to_string())?;
-    let names_bcpack = std::fs::read_to_string(dir.join(victory_profile::FILE))
-        .ok()
-        .and_then(|text| Profile::parse_with(&text, &dir, hash, true).ok())
-        .is_some_and(|p| p.table_entry("bcpack").is_some());
-    if !names_bcpack && let Some(from) = chosen.parent() {
+    let dir = victory_profile::install_file_then(&chosen, hash, &into, |staged, text| {
+        let names_bcpack = Profile::parse_with(text, staged, hash, true).ok().is_some_and(|p| p.table_entry("bcpack").is_some());
+        if names_bcpack {
+            return Ok(());
+        }
+        let Some(from) = chosen.parent() else { return Ok(()) };
         for path in bcpack_files(from) {
-            if let Ok(bytes) = std::fs::read(&path)
-                && usable(&bytes).is_ok()
-            {
-                std::fs::write(dir.join("bcpack-tables.bin"), bytes).map_err(|e| format!("{}: {e}", dir.display()))?;
-                break;
+            if let Ok(bytes) = bcpack_bytes(&path) {
+                return std::fs::write(staged.join(BCPACK_FILE), bytes)
+                    .map_err(|e| victory_profile::Refused::Table(format!("{}: {e}", staged.display())));
             }
         }
-    }
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
     Ok(dir)
 }
 
@@ -460,6 +492,22 @@ mod tests {
         assert_eq!(loaded, want);
         std::fs::remove_file(dir.path().join("t.bin")).unwrap();
         assert!(status_line(&exe, &hash).contains(" | tables=missing:extra | "));
+        // A table file over the cap is named with its reason, in the same
+        // `tables=` field the launcher reads.
+        let big = dir.path().join("p.bin");
+        std::fs::File::create(&big).unwrap().set_len(victory_profile::MAX_TABLE_SIZE + 1).unwrap();
+        std::fs::write(
+            dir.path().join(victory_profile::FILE),
+            format!(
+                "format = 1\n[image]\nblake3 = \"{}\"\n[[table]]\nname = \"pipelines\"\nfile = \"p.bin\"\nblake3 = \"{}\"\n",
+                victory_profile::hex_of(&hash),
+                victory_profile::hex_of(&[0u8; 32])
+            ),
+        )
+        .unwrap();
+        let over = status_line(&exe, &hash);
+        assert!(over.contains("| tables=missing:pipelines(over-cap) |"), "{over}");
+        std::fs::remove_file(&big).unwrap();
         std::fs::write(dir.path().join(victory_profile::FILE), "format = 1\n[image\n").unwrap();
         let refused = status_line(&exe, &hash);
         assert!(refused.starts_with("PROFILE refused ") && refused.lines().count() == 1, "{refused}");
@@ -476,6 +524,24 @@ mod tests {
             assert_eq!(exe_hash(&exe).unwrap(), *blake3::hash(b"made-up executable bytes").as_bytes());
         }
         assert!(stamp(&exe).is_some_and(|s| s.starts_with("24:")));
+    }
+
+    #[test]
+    fn a_bcpack_table_file_of_another_size_is_refused_before_it_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bcpack-tables.bin");
+        // One byte over: refused from its metadata, with the size it should
+        // have, and never read (a multi-GB file beside the executable is this).
+        std::fs::write(&path, vec![0u8; TABLES_SIZE + 1]).unwrap();
+        let err = bcpack_bytes(&path).unwrap_err();
+        assert!(err.contains(&TABLES_SIZE.to_string()), "{err}");
+        // Of the right size but not a table file: the parse refuses it.
+        std::fs::write(&path, vec![0u8; TABLES_SIZE]).unwrap();
+        assert!(bcpack_bytes(&path).is_err());
+        // A folder under the name is not a plain file.
+        let folder = dir.path().join("bcpack-folder.bin");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(bcpack_bytes(&folder).is_err());
     }
 
     #[test]

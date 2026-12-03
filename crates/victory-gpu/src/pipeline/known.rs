@@ -44,6 +44,31 @@ const PIPELINES: &str = "known-pipelines.bin";
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
 
+/// The most bytes a list of pipelines may be (256 MiB, some four times the
+/// ~50 MB the title's own list takes): a profile's `pipelines` table or the
+/// file `VICTORY_PIPELINE_LIST` names larger than this is refused before it
+/// is read, not allocated whole and walked entry by entry. A table of another
+/// title, or a stray large file named by mistake, is not this title's list.
+pub const MAX_LIST: usize = 256 << 20;
+
+/// The list of pipelines `path` holds, refused unless it is a plain file of
+/// at most [`MAX_LIST`] bytes: its size comes from the metadata, so a large
+/// file is not read to find out it is not a list.
+pub fn read_list(path: &Path) -> std::io::Result<Vec<u8>> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other(format!("{} is not a plain file", path.display())));
+    }
+    if meta.len() > MAX_LIST as u64 {
+        return Err(std::io::Error::other(format!(
+            "{} is {} bytes, more than the {MAX_LIST} a list of pipelines may be",
+            path.display(),
+            meta.len()
+        )));
+    }
+    std::fs::read(path)
+}
+
 /// `VICTORY_PIPELINE_BOOK=1`: the pipelines the title creates are kept.
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -289,8 +314,16 @@ pub struct Seed {
 }
 
 impl Seed {
-    /// The list `list` against the record in `dir`.
-    pub fn open(dir: &Path, list: &[u8]) -> Seed {
+    /// The list `list` against the record in `dir`. A list over [`MAX_LIST`]
+    /// is refused rather than walked: it is not this title's list (the callers
+    /// refuse one of that size before reading it, [`read_list`]).
+    pub fn open(dir: &Path, list: &[u8]) -> std::io::Result<Seed> {
+        if list.len() > MAX_LIST {
+            return Err(std::io::Error::other(format!(
+                "the list is {} bytes, more than the {MAX_LIST} a list of pipelines may be",
+                list.len()
+            )));
+        }
         let (keys, held) = open_record(dir);
         let (mut lacking, mut wanted, mut there, mut malformed) = (Vec::new(), HashMap::new(), 0, 0);
         let mut listed = HashSet::new();
@@ -308,7 +341,7 @@ impl Seed {
                 lacking.push((entry.to_vec(), shaders.into_iter().map(|(_, hash)| hash).collect()));
             }
         });
-        Seed { dir: dir.to_path_buf(), lacking, wanted, found: HashSet::new(), there, malformed, shaders: None }
+        Ok(Seed { dir: dir.to_path_buf(), lacking, wanted, found: HashSet::new(), there, malformed, shaders: None })
     }
 
     /// How many shaders are looked for, and how many of them were found.
@@ -734,7 +767,7 @@ mod tests {
         let mut list = [compute(1, &[10]), compute(2, &[10, 11]), compute(3, &[12]), compute(2, &[10, 11])].concat();
         list.extend(4u32.to_le_bytes());
         list.extend([7u8; 4]);
-        let mut seed = Seed::open(dir.path(), &list);
+        let mut seed = Seed::open(dir.path(), &list).unwrap();
         assert_eq!(seed.shaders(), (2, 0));
         assert!(seed.wants(&[11; 32]) && seed.wants(&[12; 32]) && !seed.wants(&[10; 32]));
         seed.add_shader(&[11; 32], &container(11)).unwrap();
@@ -757,7 +790,7 @@ mod tests {
         };
         assert_eq!(entry_parts(&entries[1]).unwrap().1, [(5, [10; 32]), (5, [11; 32])]);
         // Again: everything there.
-        let seed = Seed::open(dir.path(), &list);
+        let seed = Seed::open(dir.path(), &list).unwrap();
         assert_eq!(seed.shaders(), (1, 0));
         assert_eq!(seed.finish().unwrap(), Seeded { listed: 3, there: 2, added: 0, without_shaders: 1, malformed: 1 });
     }
@@ -783,6 +816,29 @@ mod tests {
         let mut order = Vec::new();
         walk_entries(&list, |_, e| order.push(e[0]));
         assert_eq!(order, [4, 1, 2]);
+    }
+
+    #[test]
+    fn a_list_over_the_cap_is_refused_before_it_is_read_or_walked() {
+        let dir = tempfile::tempdir().unwrap();
+        // A sparse file one byte over the cap: its size alone refuses it,
+        // and with the number it has and the cap.
+        let path = dir.path().join("list.bin");
+        std::fs::File::create(&path).unwrap().set_len(MAX_LIST as u64 + 1).unwrap();
+        let why = read_list(&path).unwrap_err().to_string();
+        assert!(why.contains("more than") && why.contains(&MAX_LIST.to_string()), "{why}");
+        // A folder under the name is not a list either.
+        let folder = dir.path().join("folder.bin");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(read_list(&folder).is_err());
+        // A slice over the cap is refused by `Seed::open` itself, before any
+        // entry is walked.
+        let big = vec![0u8; MAX_LIST + 1];
+        let why = match Seed::open(dir.path(), &big) {
+            Ok(_) => panic!("a list over the cap was accepted"),
+            Err(e) => e.to_string(),
+        };
+        assert!(why.contains("more than") && why.contains(&MAX_LIST.to_string()), "{why}");
     }
 
     #[test]

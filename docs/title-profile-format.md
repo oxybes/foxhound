@@ -27,11 +27,13 @@ A profile names the executable it is for by the hash of its file. A profile for 
 
 `victory title-profile status <executable>` prints one line that starts with `PROFILE `:
 
-- `PROFILE loaded <folder> | groups=<a,b> | tables=ok|missing:<name,..> | roles=<n>/<N> | bcpack=ok|missing | file=<profile file>`, then ` | exe=differs` for a profile of another copy and ` | others=<files>` for profiles found and not used;
+- `PROFILE loaded <folder> | groups=<a,b> | tables=ok|missing:<name>[(<why>),..] | roles=<n>/<N> | bcpack=ok|missing | file=<profile file>`, then ` | exe=differs` for a profile of another copy and ` | others=<files>` for profiles found and not used (`<why>` is `over-cap`, `not-a-file`, `differs` or `unreadable`; a table simply not there has none);
 - `PROFILE not-loaded | searched=<folder>;<folder>;.. | bcpack=ok|missing`;
 - `PROFILE refused <why> | <file>`.
 
-`roles=<n>/<N>` counts the roles below that the profile names shaders for (a family counts once). The launcher shows the line and, without a profile loaded, greys the options that need one. **Load title profile…** runs `victory title-profile install <profile> <executable>`. The chosen profile and its table files are checked first, and nothing is copied if one is missing or malformed. Then they are copied into place 2 under the names the profile gives, whatever names they had (a renamed download is found by its hash). The command then prints the same line. Picking `bcpack-tables.bin` by mistake installs the profile beside it.
+`roles=<n>/<N>` counts the roles below that the profile names shaders for (a family counts once). The launcher shows the line and, without a profile loaded, greys the options that need one. **Load title profile…** runs `victory title-profile install <profile> <executable>`. The chosen profile and its table files are checked first (found, a plain file of a size a table file may be, hashing as the profile says), and nothing is written if one is missing or malformed. Then they are copied into place 2 under the names the profile gives, whatever names they had (a renamed download is found by its hash). The command then prints the same line. Picking `bcpack-tables.bin` by mistake installs the profile beside it.
+
+The install swaps folders: the files are written to `<folder>.new-<pid>` beside the folder, the folder that was there is renamed to `<folder>.old-<pid>`, the new one renamed into its place, and the old one deleted. A run that starts meanwhile reads the old install whole or the new one whole, never one download's `profile.toml` beside the other's tables. The swap is two renames, not one: between them the folder does not exist, and a run that looks in that moment finds no profile and runs without one (the next start finds the new install). A failed install removes `<folder>.new-<pid>` and leaves the previous folder as it was. If the swap itself fails and the previous folder cannot be renamed back, it stays beside the target as `<folder>.old-<pid>` and the error says where; that name is not a place a profile is looked for in, so the folder is dead weight until the next install removes it. (The two `<pid>` folders are never places a profile is looked for in, whatever the folder they stand beside, and a leftover of any process is removed by the next install.)
 
 The run prints the profile state and its own version on the error stream whatever the log filter, so a log at `warn` still shows them. The shader commands take the executable from `VICTORY_TITLE_EXE` (the launcher sets it), else the folder they are given.
 
@@ -43,7 +45,11 @@ Textures packed with BCPack need the format's table file, `bcpack-tables.bin`, w
 2. the profile's `bcpack` table (checked against the hash the profile gives);
 3. a `bcpack*.bin` file in the places above, with or without a profile.
 
-Each must parse; one that does not is said, and the next is tried. Without any, packed textures are filled with flat grey blocks of their kind and a line says how many (`VICTORY_BCPACK_NEUTRAL=0`: such reads fail instead, as in 0.8.3, and their textures keep whatever their memory held).
+Each must parse; one that does not is said, and the next is tried. Nothing is read before its size is checked: a `bcpack*.bin` must be a plain file of exactly the BCPack table file's size (`TABLES_SIZE`, about 76 KB), so a stray or half-written file of another size is refused rather than read whole. Without any, packed textures are filled with flat grey blocks of their kind and a line says how many (`VICTORY_BCPACK_NEUTRAL=0`: such reads fail instead, as in 0.8.3, and their textures keep whatever their memory held).
+
+### Size caps
+
+No table file is read before its metadata is: it must be a plain file, and at most **256 MiB** (`victory_profile::MAX_TABLE_SIZE`, the title's own `pipelines` list takes about 50 MB). A `pipelines` list is optional, so one over the cap is left out with a line as a missing one is; a required table over it refuses the install. `victory warm` refuses a `VICTORY_PIPELINE_LIST` file of the same 256 MiB cap (`known::MAX_LIST`) before reading it.
 
 ### The pipeline list
 
@@ -169,8 +175,10 @@ A role the engine does not know is left out with a line, not an error. A `[[code
 - **Another format number:** the whole profile is refused (read before the rest, so a newer format with new keys is said as such).
 - **Patch sites that overlap**, in one group or in two: the whole profile is refused.
 - **A table file that is not a plain name** (a folder, a drive, a stream): the whole profile is refused.
+- **A table file that is not a plain file, or is over 256 MiB** (see Size caps): that table is refused before it is read; a required one refuses the whole install, an optional one is left out.
+- **A `bcpack` table file of another size** than the format's single `TABLES_SIZE`: refused before it is read, and the next table file is looked for.
 - **A patch group whose stock bytes differ** at any of its sites (or cannot be read): the group is skipped whole; nothing of it is written. Other groups are checked on their own.
-- **A table whose file is missing or hashes otherwise:** that table is refused, and the launcher's line says `tables=missing:<name>`; the feature that needs it is off (for `bcpack`, see the BCPack table file above).
+- **A table whose file is missing, hashes otherwise, is not a plain file or is over 256 MiB:** that table is refused, and the launcher's line says `tables=missing:<name>` with the reason in parentheses when there is one (`pipelines(over-cap)`); the feature that needs it is off (for `bcpack`, see the BCPack table file above). One such candidate beside the profile does not end the search: a renamed copy of the file that hashes right is still found.
 - **A malformed entry:** the whole profile is refused, with the entry named.
 
 Every line says file names and hashes, never title words.

@@ -76,7 +76,7 @@ fn game_folders() -> Vec<PathBuf> {
 /// `known::Seed`). One line says what came of it.
 fn seed(dir: &Path) -> Result<()> {
     let list = match std::env::var_os("VICTORY_PIPELINE_LIST") {
-        Some(file) => std::fs::read(&file)
+        Some(file) => known::read_list(Path::new(&file))
             .with_context(|| format!("VICTORY_PIPELINE_LIST {}", Path::new(&file).display()))?,
         None => {
             let Some(profile) = victory_profile::get() else { return Ok(()) };
@@ -88,7 +88,7 @@ fn seed(dir: &Path) -> Result<()> {
     };
     let began = Instant::now();
     std::fs::create_dir_all(dir)?;
-    let mut seed = known::Seed::open(dir, &list);
+    let mut seed = known::Seed::open(dir, &list)?;
     let mut folders = Vec::new();
     if seed.shaders().0 > 0 {
         folders = game_folders();
