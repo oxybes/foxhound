@@ -688,15 +688,14 @@ fn timers(base: usize, size: usize) {
     if std::env::var("VICTORY_TIMER_LOG").ok().as_deref() != Some("1") {
         return;
     }
-    let place = |name: &str| victory_profile::get().and_then(|p| p.place(name)).map(|at| at as usize);
+    let place = |name: &str| {
+        victory_profile::get().and_then(|p| p.place_within(name, 0x14, size as u64)).map(|at| at as usize)
+    };
     let (Some(frame_us), Some(limiter_on)) = (place("frame_time_us"), place("limiter_on")) else {
         eprintln!("VIctory: VICTORY_TIMER_LOG needs a title profile with the timers' places: off");
         return;
     };
     let timers: Vec<usize> = (0..).map_while(|i| place(&format!("timer.{i}"))).collect();
-    if timers.iter().chain([&frame_us, &limiter_on]).any(|&rva| rva + 0x14 > size) {
-        return;
-    }
     std::thread::spawn(move || {
         let start = std::time::Instant::now();
         let u32_at = |rva: usize| {
@@ -755,8 +754,12 @@ fn settings_dump(base: usize, size: usize) {
         return;
     }
     let place = |name: &str| victory_profile::get().and_then(|p| p.place(name)).map(|v| v as usize);
+    // The settings object's pointer is in the image (`settings_snapshot` reads
+    // 8 bytes there); its slot, method and offset are numbers in that object,
+    // not offsets of the image, so they are taken as they are.
+    let root = victory_profile::get().and_then(|p| p.place_within("settings.root", 8, size as u64)).map(|v| v as usize);
     let (Some(root), Some(slot), Some(method), Some(offset)) =
-        (place("settings.root"), place("settings.slot"), place("settings.method"), place("settings.offset"))
+        (root, place("settings.slot"), place("settings.method"), place("settings.offset"))
     else {
         eprintln!("VIctory: VICTORY_SETTINGS_DUMP and VICTORY_SETTINGS_SET need a title profile with the settings' places: off");
         return;

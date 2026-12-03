@@ -10,9 +10,10 @@
 //! A profile is for one executable, named by the BLAKE3 hash of its file.
 //! One for another executable (a changed or updated copy) is used for its
 //! shaders' roles and its tables only, never for its patch groups or places
-//! (`VICTORY_PROFILE_ANY_EXE=0`: refused whole); a group whose stock bytes
-//! differ is skipped whole; a table whose hash differs is refused. Each
-//! refusal is said once, with file names and hashes, never title words.
+//! (`VICTORY_PROFILE_ANY_EXE=0`, `off`, `false` or `no`: refused whole); a
+//! group whose stock bytes differ is skipped whole; a table whose hash differs
+//! is refused. Each refusal is said once, with file names and hashes, never
+//! title words.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -51,6 +52,31 @@ pub const ROLES: &[&str] = &[
     "ambient.",
     "water.",
     "pass.",
+];
+
+/// The roles the engine reads while the title runs, and what the title loses
+/// with a profile that names no shader for one: the list an install checks, so
+/// that a role missing from a profile is said when it is installed rather than
+/// lost in a frame. The translator's roles are switches by design, except
+/// `lds_unbounded` (the engine asks for it at run time, and without it the
+/// programs keep their bounds checks); `pass.*` feeds a diagnostics census,
+/// and `early_pipeline` and `cull_census` are read by nothing, so none of
+/// those others is here (`docs/title-profile-format.md`).
+pub const LOAD_BEARING_ROLES: &[(&str, &str)] = &[
+    ("bake", "the textures a bake's pixel shaders pick by index are not uploaded before they draw, and their pipelines are not made at creation"),
+    ("bake_geometry", "pixel shaders of a bake are not caught by its geometry stage, so their textures are not uploaded"),
+    ("face_shapes", "the character's face is lost for the scene: its blend-shape program is not made at first use, and its once-only dispatch is dropped"),
+    ("interface_composite", "frame generation cannot tell the picture before the interface apart, so the interface is generated too"),
+    ("scene_input", "a first-scene producer is made when the first frame needs it, and that frame can miss it"),
+    ("leave_out", "no pipeline of the role is left out: all of them are made and compiled"),
+    ("lds_unbounded", "the programs keep their shared-memory bounds checks instead of the title's own reads"),
+    ("rt_resolve", "hit resolves are not left out while ray tracing is skipped, and clog the cold compile queue"),
+    ("probe_ray_activation", "ray activation is not left out while probe rays are skipped, and screens take a magenta cast"),
+    ("ambient.resolve", "the stand-in for indirect light has no reflection resolve input"),
+    ("ambient.radiance", "the stand-in for indirect light has no radiance input"),
+    ("ambient.air", "the stand-in for indirect light has no air input"),
+    ("ambient.miss", "the stand-in for indirect light has no miss input"),
+    ("water.leave_out", "VICTORY_WATER_LEAVE_OUT=1 leaves nothing out: the water programs run"),
 ];
 
 /// The roles that decide how a shader is translated: they, and the code
@@ -278,6 +304,10 @@ pub enum Refused {
     Value { group: String, value: String },
     /// A table's file is not there, or its hash differs.
     Table(String),
+    /// The install was refused: the profile names no shader for these roles
+    /// the engine reads at run time ([`LOAD_BEARING_ROLES`]), each with what
+    /// it is for (`--allow-empty-roles` installs it anyway).
+    EmptyRoles(Vec<(&'static str, &'static str)>),
 }
 
 impl std::fmt::Display for Refused {
@@ -295,6 +325,14 @@ impl std::fmt::Display for Refused {
             Refused::Missing(what) => write!(f, "the title profile has no {what}"),
             Refused::Value { group, value } => write!(f, "the patch group {group} needs the value {value}, which this run has not: not applied"),
             Refused::Table(why) => write!(f, "a title profile table was refused: {why}"),
+            Refused::EmptyRoles(roles) => {
+                let names: Vec<&str> = roles.iter().map(|(role, _)| *role).collect();
+                write!(
+                    f,
+                    "the title profile names no shader for the roles the engine reads at run time: {} (--allow-empty-roles installs it anyway)",
+                    names.join(", ")
+                )
+            }
         }
     }
 }
@@ -326,9 +364,17 @@ pub struct Profile {
 }
 
 /// Whether a profile for another executable is used for its shaders' roles
-/// and tables (`VICTORY_PROFILE_ANY_EXE`, on; `0`: refused whole, as before).
+/// and tables (`VICTORY_PROFILE_ANY_EXE`, on; `0`, `off`, `false` or `no`, in
+/// any case: refused whole, as before).
 fn any_exe() -> bool {
-    std::env::var_os("VICTORY_PROFILE_ANY_EXE").is_none_or(|v| v != "0")
+    any_exe_from(std::env::var_os("VICTORY_PROFILE_ANY_EXE").map(|v| v.to_string_lossy().into_owned()).as_deref())
+}
+
+/// Whether the value of `VICTORY_PROFILE_ANY_EXE` (none when unset) lets a
+/// profile for another executable be used: `0`, `off`, `false` and `no` say
+/// no, in any case; anything else, and nothing at all, says yes.
+fn any_exe_from(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 // Only the format number, read before the rest (a newer format may have keys
@@ -424,6 +470,10 @@ struct TableEntry {
     blake3: String,
 }
 
+/// The FNV-1a 64 of the empty name: a `name_len` of 0 with it would match
+/// every `CS_` program of a container, so no entry may carry it.
+const EMPTY_NAME_FNV: u64 = 0xcbf2_9ce4_8422_2325;
+
 /// A shader's identity from an entry: exactly one of a 16-hex `hash`, a
 /// 32-hex `digest`, or `name_len` with a 16-hex `name_fnv`.
 fn shader_id(role: &str, hash: Option<&str>, digest: Option<&str>, name_len: Option<u32>, name_fnv: Option<&str>) -> Result<ShaderId, Refused> {
@@ -445,7 +495,16 @@ fn shader_id(role: &str, hash: Option<&str>, digest: Option<&str>, name_len: Opt
             if fnv.len() != 16 {
                 return Err(bad("name_fnv is not 16 hex digits"));
             }
-            Ok(ShaderId::Name { len, fnv: u64::from_str_radix(fnv, 16).map_err(|_| bad("name_fnv"))? })
+            // Short names are the `CS_` prefix itself: a length of 0 (or 1, 2)
+            // would match the prefix at every position of every program.
+            if len < 3 {
+                return Err(bad("name_len is less than 3: such a name matches the CS_ prefix of every program"));
+            }
+            let fnv = u64::from_str_radix(fnv, 16).map_err(|_| bad("name_fnv"))?;
+            if fnv == EMPTY_NAME_FNV {
+                return Err(bad("name_fnv is the hash of the empty name"));
+            }
+            Ok(ShaderId::Name { len, fnv })
         }
         _ => Err(bad("give one of hash, digest, or name_len with name_fnv")),
     }
@@ -784,6 +843,16 @@ impl Profile {
         self.places.get(name).copied()
     }
 
+    /// Place `name` ([[place]]), if `len` bytes read there lie inside an image
+    /// of `size` bytes: `offset.checked_add(len) <= size`. A garbled place is
+    /// then never read past the image, where the arithmetic of a release build
+    /// would wrap and pass a plain `offset + len > size` check. Diagnostic
+    /// readers that walk the image (the timers, the settings object) ask this.
+    pub fn place_within(&self, name: &str, len: u64, size: u64) -> Option<u64> {
+        let at = self.place(name)?;
+        at.checked_add(len).filter(|&end| end <= size).map(|_| at)
+    }
+
     /// Whether the profile has patch group `group` (checked or not).
     pub fn has_group(&self, group: &str) -> bool {
         self.groups.contains_key(group)
@@ -827,6 +896,24 @@ impl Profile {
         let (file, hash) = self.tables.get(name).ok_or_else(|| Refused::Missing(format!("table {name}")))?;
         table_place(&self.table_dirs, file, hash).map_err(|why| Refused::Table(format!("{name}: {why}")))
     }
+}
+
+/// Whether the profile names a shader for `role` ([`LOAD_BEARING_ROLES`]
+/// entries: a role, or a family, counting once).
+fn names_role(profile: &Profile, role: &str) -> bool {
+    profile.shaders.keys().any(|named| plays_known(role, named))
+}
+
+/// The roles of [`LOAD_BEARING_ROLES`] the profile names no shader for, with
+/// what each is for: what an install prints and refuses on
+/// (`--allow-empty-roles` installs it anyway), and what a run says at info.
+pub fn empty_load_bearing(profile: &Profile) -> Vec<(&'static str, &'static str)> {
+    LOAD_BEARING_ROLES.iter().copied().filter(|&(role, _)| !names_role(profile, role)).collect()
+}
+
+/// How many of [`LOAD_BEARING_ROLES`] the profile names shaders for.
+pub fn named_load_bearing(profile: &Profile) -> usize {
+    LOAD_BEARING_ROLES.len() - empty_load_bearing(profile).len()
 }
 
 /// The largest a table file may be, in bytes (256 MiB): the title's own
@@ -1179,6 +1266,15 @@ pub fn find(exe_dir: Option<&Path>, executable: &[u8; 32]) -> Option<Profile> {
         roles = %profile.role_counts().iter().map(|(r, n)| format!("{r}={n}")).collect::<Vec<_>>().join(","),
         "title profile: shaders per role"
     );
+    // The roles an install would have refused: a run that was not installed
+    // through this build still says which features it loses (once, here).
+    let empty = empty_load_bearing(&profile);
+    if !empty.is_empty() {
+        tracing::info!(
+            roles = %empty.iter().map(|(role, why)| format!("{role} ({why})")).collect::<Vec<_>>().join("; "),
+            "the title profile names no shader for these roles the engine reads at run time: each is a feature off (docs/title-profile-format.md)"
+        );
+    }
     // The translator's stand-in for shadow rays, said once a run (a translation the shader cache
     // serves says nothing of it): the profile's shadow-ray programs answer "occluded" while the
     // structures are not built.
@@ -1231,8 +1327,9 @@ pub struct Report {
     /// more than "not there" (`None`), for the launcher's line
     /// (`tables=missing:pipelines(over-cap)`).
     pub missing_tables: Vec<(String, String, Option<&'static str>)>,
-    /// How many of the engine's roles ([`ROLES`], a family counting once) it
-    /// names shaders for, and how many shaders in all.
+    /// How many of the roles the engine reads at run time
+    /// ([`LOAD_BEARING_ROLES`]) it names shaders for, and how many shaders in
+    /// all.
     pub roles: usize,
     pub shaders: usize,
     /// For another copy of the executable (patch groups left out).
@@ -1275,7 +1372,7 @@ pub fn status(exe_dir: Option<&Path>, executable: &[u8; 32]) -> Status {
                 groups: p.group_names().into_iter().map(str::to_string).collect(),
                 tables: p.table_names().into_iter().map(str::to_string).collect(),
                 missing_tables,
-                roles: ROLES.iter().filter(|&&known| p.shaders.keys().any(|role| plays_known(known, role))).count(),
+                roles: named_load_bearing(&p),
                 shaders: p.shader_count(),
                 exe_differs: p.exe_differs,
                 others: found.others,
@@ -1294,13 +1391,13 @@ pub fn status(exe_dir: Option<&Path>, executable: &[u8; 32]) -> Status {
 pub const OPTIONAL_TABLES: &[&str] = &["pipelines"];
 
 /// Installs the profile at `chosen` (a profile file) for `executable`: it is
-/// read and checked first (a malformed profile, or a table file not beside
-/// it, is refused and nothing is written; one for another copy of the
-/// executable only with `VICTORY_PROFILE_ANY_EXE` on), then it and its table
-/// files are copied into `into` ([`installed_place`]) under the names the
-/// profile gives, whatever names they had. An [optional table](OPTIONAL_TABLES)
-/// whose file is missing or does not hash is left out with a warning. The
-/// folder it went to.
+/// read and checked first (a malformed profile, a table file not beside it, or
+/// a role the engine reads at run time that the profile leaves empty is
+/// refused and nothing is written; one for another copy of the executable only
+/// with `VICTORY_PROFILE_ANY_EXE` on), then it and its table files are copied
+/// into `into` ([`installed_place`]) under the names the profile gives,
+/// whatever names they had. An [optional table](OPTIONAL_TABLES) whose file is
+/// missing or does not hash is left out with a warning. The folder it went to.
 ///
 /// The install swaps folders: everything is written to `<into>.new-<pid>`
 /// beside the folder, the folder that was there is renamed to
@@ -1315,7 +1412,21 @@ pub const OPTIONAL_TABLES: &[&str] = &["pipelines"];
 /// `<into>.old-<pid>` when it cannot be renamed back, and the next install
 /// removes it.
 pub fn install_file(chosen: &Path, executable: &[u8; 32], into: &Path) -> Result<PathBuf, Refused> {
-    install_file_then(chosen, executable, into, |_, _| Ok(()))
+    install_file_with(chosen, executable, into, false).map(|(path, _)| path)
+}
+
+/// [`install_file`], with `allow_empty_roles`: a profile that names no shader
+/// for a role of [`LOAD_BEARING_ROLES`] is refused
+/// ([`Refused::EmptyRoles`]), or with `allow_empty_roles` installed anyway,
+/// saying the empty roles. Returns the folder it went to and those roles,
+/// each with what it is for.
+pub fn install_file_with(
+    chosen: &Path,
+    executable: &[u8; 32],
+    into: &Path,
+    allow_empty_roles: bool,
+) -> Result<(PathBuf, Vec<(&'static str, &'static str)>), Refused> {
+    install_file_then_with(chosen, executable, into, allow_empty_roles, |_, _| Ok(()))
 }
 
 /// [`install_file`], with `fill` called on the new folder (and the profile's
@@ -1331,9 +1442,36 @@ pub fn install_file_then(
     into: &Path,
     fill: impl FnOnce(&Path, &str) -> Result<(), Refused>,
 ) -> Result<PathBuf, Refused> {
+    install_file_then_with(chosen, executable, into, false, fill).map(|(path, _)| path)
+}
+
+/// [`install_file_then`], with `allow_empty_roles` (see [`install_file_with`]):
+/// a profile that names no shader for a role of [`LOAD_BEARING_ROLES`] is
+/// refused ([`Refused::EmptyRoles`]) before anything is written, or with
+/// `allow_empty_roles` installed anyway and those roles said. Returns the
+/// folder it went to and the empty roles.
+pub fn install_file_then_with(
+    chosen: &Path,
+    executable: &[u8; 32],
+    into: &Path,
+    allow_empty_roles: bool,
+    fill: impl FnOnce(&Path, &str) -> Result<(), Refused>,
+) -> Result<(PathBuf, Vec<(&'static str, &'static str)>), Refused> {
     let text = read_text(chosen).map_err(|e| Refused::Unreadable(format!("{}: {e}", chosen.display())))?;
     let from = chosen.parent().unwrap_or(Path::new("."));
     let profile = Profile::parse_with(&text, from, executable, any_exe())?;
+    // A role the engine reads at run time that the profile leaves empty is
+    // said here rather than lost in a frame (the `face_shapes` lesson): the
+    // install refuses it, with nothing written, unless the user insists.
+    let empty = empty_load_bearing(&profile);
+    if !empty.is_empty() {
+        if !allow_empty_roles {
+            return Err(Refused::EmptyRoles(empty));
+        }
+        for (role, why) in &empty {
+            tracing::warn!(role, why = *why, "the title profile leaves this role the engine reads at run time empty: its feature is off");
+        }
+    }
     // Every table is found and hashed (never read whole) before anything is
     // written: a profile that cannot be installed whole is refused with the
     // install that is there untouched.
@@ -1439,7 +1577,7 @@ pub fn install_file_then(
         // dead weight (no search names it) and is cleared by the next install.
         tracing::warn!(path = %previous.display(), "the previous install could not be removed: {e}");
     }
-    Ok(into.to_path_buf())
+    Ok((into.to_path_buf(), empty))
 }
 
 /// A sibling of `into` for a step of the install: `<into>.new-<pid>` (the
@@ -1523,9 +1661,54 @@ replace = "90909090"
 role = "bake"
 hash = "0123456789abcdef"
 [[shader]]
+role = "bake_geometry"
+hash = "0123456789abcdee"
+[[shader]]
+role = "face_shapes"
+hash = "0123456789abcded"
+[[shader]]
+role = "interface_composite"
+hash = "0123456789abcdec"
+[[shader]]
+role = "scene_input"
+hash = "0123456789abcdeb"
+[[shader]]
+role = "leave_out"
+hash = "0123456789abcdea"
+[[shader]]
+role = "lds_unbounded"
+hash = "0123456789abcde9"
+[[shader]]
+role = "water.leave_out"
+hash = "0123456789abcde8"
+[[shader]]
+role = "rt_resolve"
+name_len = 20
+name_fnv = "68541240ea05c84a"
+[[shader]]
+role = "probe_ray_activation"
+name_len = 28
+name_fnv = "4a105f92c2a38ecc"
+[[shader]]
+role = "ambient.resolve"
+name_len = 20
+name_fnv = "1111111111111111"
+[[shader]]
+role = "ambient.radiance"
+name_len = 21
+name_fnv = "2222222222222222"
+[[shader]]
+role = "ambient.air"
+name_len = 15
+name_fnv = "3333333333333333"
+[[shader]]
+role = "ambient.miss"
+name_len = 16
+name_fnv = "4444444444444444"
+[[shader]]
 role = "ambient.depth"
 name_len = 12
-name_fnv = "cbf29ce484222325"
+name_fnv = "5555555555555555"
 [[shader]]
 role = "pass.4"
 hash = "00000000000000ff"
@@ -1558,7 +1741,7 @@ blake3 = "{}"
         let (dir, bytes, hash, text) = setup();
         let p = Profile::parse(&text, dir.path(), &hash).unwrap();
         assert!(p.plays(ShaderId::Hash(0x0123_4567_89ab_cdef), "bake"));
-        assert_eq!(p.shaders("ambient.depth"), &[ShaderId::Name { len: 12, fnv: 0xcbf2_9ce4_8422_2325 }]);
+        assert_eq!(p.shaders("ambient.depth"), &[ShaderId::Name { len: 12, fnv: 0x5555_5555_5555_5555 }]);
         assert_eq!(p.family("pass.").count(), 1);
         // A role the engine does not know is left out, not an error.
         assert!(p.shaders("not_a_role").is_empty());
@@ -1572,6 +1755,45 @@ blake3 = "{}"
         let (dir, _, _, text) = setup();
         let other = [7u8; 32];
         assert!(matches!(Profile::parse(&text, dir.path(), &other), Err(Refused::Image { .. })));
+    }
+
+    #[test]
+    fn a_name_shorter_than_three_or_the_empty_names_hash_is_refused() {
+        let (dir, _, hash, text) = setup();
+        let name = |len: &str, fnv: &str| {
+            text.replacen(
+                "role = \"ambient.depth\"\nname_len = 12\nname_fnv = \"5555555555555555\"",
+                &format!("role = \"ambient.depth\"\nname_len = {len}\nname_fnv = \"{fnv}\""),
+                1,
+            )
+        };
+        // A name of length 0 (or 1, 2) matches the `CS_` prefix at every
+        // position of every program: it would make the role name everything.
+        for len in ["0", "1", "2"] {
+            assert!(matches!(Profile::parse(&name(len, "5555555555555555"), dir.path(), &hash), Err(Refused::Entry(_))), "{len}");
+        }
+        // The empty name's FNV-1a is refused whatever the length says.
+        assert!(matches!(Profile::parse(&name("12", "cbf29ce484222325"), dir.path(), &hash), Err(Refused::Entry(_))));
+        // Three characters is a name.
+        let p = Profile::parse(&name("3", "5555555555555555"), dir.path(), &hash).unwrap();
+        assert_eq!(p.shaders("ambient.depth"), &[ShaderId::Name { len: 3, fnv: 0x5555_5555_5555_5555 }]);
+    }
+
+    #[test]
+    fn the_switch_that_lets_another_executables_profile_be_used_takes_off_as_no() {
+        for no in ["0", "off", "Off", "false", "FALSE", "no", " 0 "] {
+            assert!(!any_exe_from(Some(no)), "{no:?}");
+        }
+        for yes in [None, Some("1"), Some("on"), Some("true"), Some("")] {
+            assert!(any_exe_from(yes), "{yes:?}");
+        }
+        // A profile for another executable is refused with the switch off.
+        let (dir, _, _, text) = setup();
+        let other = [7u8; 32];
+        assert!(matches!(
+            Profile::parse_with(&text, dir.path(), &other, any_exe_from(Some("off"))),
+            Err(Refused::Image { .. })
+        ));
     }
 
     #[test]
@@ -1671,6 +1893,21 @@ blake3 = "{}"
         // A value not given: refused, nothing written.
         assert!(matches!(p.writes("out", &Values::default().u32("rate", 60), read), Err(Refused::Value { .. })));
         assert_eq!(p.place("frame_time"), Some(0x40));
+    }
+
+    #[test]
+    fn a_place_past_the_image_is_not_used() {
+        let (dir, _, hash, text) = setup();
+        let text = format!("{text}\n[[place]]\nname = \"near\"\noffset = 0x40\n[[place]]\nname = \"far\"\noffset = 18446744073709551615\n");
+        let p = Profile::parse(&text, dir.path(), &hash).unwrap();
+        assert_eq!(p.place_within("near", 0x14, 4096), Some(0x40));
+        assert_eq!(p.place_within("near", 0x14, 0x40), None, "the last byte read is past the image");
+        // A garbled offset: `offset + len` wraps in a release build, so the
+        // sum is checked and the place is not used.
+        assert_eq!(p.place("far"), Some(u64::MAX));
+        assert_eq!(p.place_within("far", 1, 4096), None);
+        assert_eq!(p.place_within("absent", 1, 4096), None);
+        assert_eq!(p.place_within("near", 0, 0x40), Some(0x40), "no bytes read, the offset itself is enough");
     }
 
     #[test]
@@ -1785,6 +2022,48 @@ blake3 = "{}"
         if default_switches() {
             match status(Some(&target), &hash) {
                 Status::Loaded(r) => assert!(r.missing_tables.is_empty() && same_place(&r.file, &target.join(FILE)), "{r:?}"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_install_refuses_a_profile_that_leaves_a_role_empty_until_it_is_allowed() {
+        let (dir, _, hash, text) = setup();
+        let chosen = dir.path().join(FILE);
+        std::fs::write(&chosen, &text).unwrap();
+        let into = tempfile::tempdir().unwrap();
+        let target = into.path().join("profiles");
+        // The whole profile installs as before.
+        install_file(&chosen, &hash, &target).unwrap();
+        let installed = std::fs::read(target.join(FILE)).unwrap();
+        // A copy that names no shader for `face_shapes`: refused, with what
+        // that costs, and the install that is there is untouched.
+        let incomplete = text.replacen("role = \"face_shapes\"", "role = \"not_a_role\"", 1);
+        std::fs::write(&chosen, &incomplete).unwrap();
+        let err = install_file(&chosen, &hash, &target).unwrap_err();
+        let empty = match &err {
+            Refused::EmptyRoles(empty) => empty,
+            other => panic!("{other:?}"),
+        };
+        assert!(empty.iter().any(|&(role, why)| role == "face_shapes" && !why.is_empty()), "{err}");
+        assert!(!empty.iter().any(|&(role, _)| role == "bake"));
+        assert!(err.to_string().contains("face_shapes"), "{err}");
+        assert_eq!(std::fs::read(target.join(FILE)).unwrap(), installed);
+        if default_switches() {
+            match status(Some(&target), &hash) {
+                Status::Loaded(r) => assert_eq!(r.roles, LOAD_BEARING_ROLES.len(), "{r:?}"),
+                other => panic!("{other:?}"),
+            }
+        }
+        // The flag installs it anyway, and the roles it leaves empty come back
+        // to be said.
+        let (path, empty) = install_file_with(&chosen, &hash, &target, true).unwrap();
+        assert_eq!(path, target);
+        assert!(empty.iter().any(|&(role, _)| role == "face_shapes"));
+        if default_switches() {
+            match status(Some(&target), &hash) {
+                Status::Loaded(r) => assert_eq!(r.roles, LOAD_BEARING_ROLES.len() - 1, "{r:?}"),
                 other => panic!("{other:?}"),
             }
         }
@@ -2045,11 +2324,11 @@ blake3 = "{}"
         let text = format!(
             "{text}\n[[shader]]\nrole = \"bake\"\ndigest = \"00112233445566778899aabbccddeeff\"\n\
              [[shader]]\nrole = \"shadow_rays\"\nhash = \"fedcba9876543210\"\n\
-             [[shader]]\nrole = \"shadow_rays\"\nname_len = 9\nname_fnv = \"cbf29ce484222325\"\n"
+             [[shader]]\nrole = \"shadow_rays\"\nname_len = 9\nname_fnv = \"0123456789abcdef\"\n"
         );
         let p = Profile::parse(&text, dir.path(), &hash).unwrap();
         assert_eq!(p.shaders("bake"), &[ShaderId::Hash(0x0123_4567_89ab_cdef)]);
-        assert_eq!(p.shaders("shadow_rays"), &[ShaderId::Name { len: 9, fnv: 0xcbf2_9ce4_8422_2325 }]);
+        assert_eq!(p.shaders("shadow_rays"), &[ShaderId::Name { len: 9, fnv: 0x0123_4567_89ab_cdef }]);
     }
 
     /// docs/title-profile-format.md's role table has one row per role, with

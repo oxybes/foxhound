@@ -184,16 +184,21 @@ pub struct Tables {
 struct Reader<'a>(&'a [u8]);
 
 impl Reader<'_> {
-    fn bytes<const N: usize>(&mut self) -> [u8; N] {
-        let (head, rest) = self.0.split_at(N);
-        self.0 = rest;
-        head.try_into().unwrap_or([0; N])
+    /// The next `N` bytes; a table file that ends before them is an [`Error`],
+    /// never a panic: `split_at` would panic on a short slice, and a table file
+    /// is read from outside this repository.
+    fn bytes<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+        let head = self.0.get(..N).ok_or(Error("table file ends before its last entry"))?;
+        self.0 = &self.0[N..];
+        let mut out = [0; N];
+        out.copy_from_slice(head);
+        Ok(out)
     }
-    fn u8(&mut self) -> u8 {
-        self.bytes::<1>()[0]
+    fn u8(&mut self) -> Result<u8, Error> {
+        Ok(self.bytes::<1>()?[0])
     }
-    fn u16(&mut self) -> u16 {
-        u16::from_le_bytes(self.bytes())
+    fn u16(&mut self) -> Result<u16, Error> {
+        Ok(u16::from_le_bytes(self.bytes()?))
     }
 }
 
@@ -215,7 +220,7 @@ impl Tables {
         let mut models = Box::new([ModelTable::default(); MODELS]);
         for m in 0..MODELS {
             for f in &mut freq[m] {
-                *f = u32::from(r.u16());
+                *f = u32::from(r.u16()?);
             }
             // Model 16 g + shape has g + 2 buckets; bucket b > 0 holds 2^(b-1) symbols.
             let used = m / 16 + 2;
@@ -256,73 +261,73 @@ impl Tables {
                 *b = idx as u8 | if crosses { 0x80 } else { 0 };
             }
         }
-        let rank1 = r.bytes();
-        let rank3a = r.bytes();
-        let rank3c = r.bytes();
-        let rank4 = r.bytes();
-        let rank5 = r.bytes();
+        let rank1 = r.bytes()?;
+        let rank3a = r.bytes()?;
+        let rank3c = r.bytes()?;
+        let rank4 = r.bytes()?;
+        let rank5 = r.bytes()?;
         let mut ctrl7 = [0u16; 512];
         for c in &mut ctrl7 {
-            *c = r.u16();
+            *c = r.u16()?;
         }
-        let mut plain = |ep: usize, ix: usize| {
+        let mut plain = |ep: usize, ix: usize| -> Result<Vec<Plain>, Error> {
             (0..DICTIONARY)
                 .map(|_| {
                     let mut p = Plain::default();
                     for v in &mut p.ep[..ep] {
-                        *v = r.u8();
+                        *v = r.u8()?;
                     }
                     for v in &mut p.ix[..ix] {
-                        *v = r.u8();
+                        *v = r.u8()?;
                     }
-                    p
+                    Ok(p)
                 })
-                .collect::<Vec<_>>()
+                .collect()
         };
-        let bc1 = plain(6, 16);
-        let bc3 = plain(8, 32);
-        let bc4 = plain(2, 16);
-        let bc5 = plain(4, 32);
+        let bc1 = plain(6, 16)?;
+        let bc3 = plain(8, 32)?;
+        let bc4 = plain(2, 16)?;
+        let bc5 = plain(4, 32)?;
         let bc6 = (0..DICTIONARY)
             .map(|_| {
                 // The endpoint entry's mode byte plays no part in decoding.
-                r.u8();
+                r.u8()?;
                 let mut ep = Bc6Ep::default();
                 for v in ep.e.as_flattened_mut() {
-                    *v = r.u16();
+                    *v = r.u16()?;
                 }
                 let mut ix = Bc6Ix {
-                    mode: r.u8(),
+                    mode: r.u8()?,
                     ..Default::default()
                 };
                 for v in &mut ix.ix {
-                    *v = r.u16() as i16;
+                    *v = r.u16()? as i16;
                 }
-                (ep, ix)
+                Ok((ep, ix))
             })
-            .collect();
+            .collect::<Result<Vec<_>, Error>>()?;
         let bc7 = (0..DICTIONARY)
             .map(|_| {
                 let mut ep = Bc7Ep {
-                    ctrl: r.u16(),
+                    ctrl: r.u16()?,
                     ..Default::default()
                 };
                 for v in ep.rows.as_flattened_mut() {
-                    *v = r.u16();
+                    *v = r.u16()?;
                 }
                 let mut ix = Bc7Ix {
-                    bits: [r.u8(), r.u8()],
+                    bits: [r.u8()?, r.u8()?],
                     ..Default::default()
                 };
                 // Unused: the widths again in all entries but the first.
-                r.u16();
+                r.u16()?;
                 // Only 15 slots for set 1, which no entry uses (0 bits).
                 for v in &mut ix.ix.as_flattened_mut()[..31] {
-                    *v = r.u16() as i16;
+                    *v = r.u16()? as i16;
                 }
-                (ep, ix)
+                Ok((ep, ix))
             })
-            .collect();
+            .collect::<Result<Vec<_>, Error>>()?;
         Ok(Tables {
             freq,
             start,
@@ -2446,6 +2451,22 @@ mod tests {
         let mut no_tiling = tables();
         no_tiling[0] = 1;
         assert!(Tables::parse(&no_tiling).is_err());
+    }
+
+    /// A table file short of its last entry is an [`Error`], never a panic:
+    /// `Reader` takes bytes with `get(..)`, and the size the file claims is
+    /// not trusted to fit every read of it.
+    #[test]
+    fn a_short_table_is_an_error_not_a_panic() {
+        let mut short = tables();
+        short.truncate(TABLES_SIZE - 1);
+        assert!(Tables::parse(&short).is_err());
+        assert!(Tables::parse(&short[..short.len() / 2]).is_err());
+        assert!(Reader(&[]).bytes::<4>().is_err());
+        assert!(Reader(&[1, 2, 3]).bytes::<4>().is_err());
+        assert!(Reader(&[1, 2, 3]).u16().is_ok(), "two bytes are a u16");
+        assert!(Reader(&[1]).u16().is_err());
+        assert_eq!(Reader(&[1, 2, 3, 4]).bytes::<4>().unwrap(), [1, 2, 3, 4]);
     }
 
     #[test]

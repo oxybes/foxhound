@@ -39,7 +39,15 @@ enum ProfileAction {
     /// Whether a profile is there for the executable.
     Status { exe: PathBuf },
     /// Install a chosen profile for the executable.
-    Install { profile: PathBuf, exe: PathBuf },
+    Install {
+        profile: PathBuf,
+        exe: PathBuf,
+        /// Install a profile that names no shader for a role the engine reads
+        /// at run time (an empty role is a feature the run loses silently; the
+        /// install refuses it and says which).
+        #[arg(long)]
+        allow_empty_roles: bool,
+    },
     /// Write the pipelines of the record in the cache folder (runs with
     /// `VICTORY_PIPELINE_BOOK=1` write it) to `out` as a profile's `pipelines`
     /// table, without their shaders: those runs drew with first. Prints the

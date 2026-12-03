@@ -21,7 +21,7 @@ Profile files are read as UTF-8 (with or without a byte-order mark) or as UTF-16
 
 ### A changed or updated executable
 
-A profile names the executable it is for by the hash of its file. A profile for another copy (a patched or updated executable) is still used for its shaders' roles and its tables. Its patch groups (output size, upscaler route, frame rate) and places are not used, because their offsets belong to the other file; the log says so (`exe=differs`). If a copy kept beside the executable (a `.bak` or `.orig`, or another file named after it) is the one the profile is for, the log says to put that copy back. `VICTORY_PROFILE_ANY_EXE=0` refuses such a profile whole instead.
+A profile names the executable it is for by the hash of its file. A profile for another copy (a patched or updated executable) is still used for its shaders' roles and its tables. Its patch groups (output size, upscaler route, frame rate) and places are not used, because their offsets belong to the other file; the log says so (`exe=differs`). If a copy kept beside the executable (a `.bak` or `.orig`, or another file named after it) is the one the profile is for, the log says to put that copy back. `VICTORY_PROFILE_ANY_EXE=0` refuses such a profile whole instead (`off`, `false` and `no` do the same, in any case; anything else, and nothing at all, lets it be used).
 
 ### The launcher's line
 
@@ -31,7 +31,9 @@ A profile names the executable it is for by the hash of its file. A profile for 
 - `PROFILE not-loaded | searched=<folder>;<folder>;.. | bcpack=ok|missing`;
 - `PROFILE refused <why> | <file>`.
 
-`roles=<n>/<N>` counts the roles below that the profile names shaders for (a family counts once). The launcher shows the line and, without a profile loaded, greys the options that need one. **Load title profile…** runs `victory title-profile install <profile> <executable>`. The chosen profile and its table files are checked first (found, a plain file of a size a table file may be, hashing as the profile says), and nothing is written if one is missing or malformed. Then they are copied into place 2 under the names the profile gives, whatever names they had (a renamed download is found by its hash). The command then prints the same line. Picking `bcpack-tables.bin` by mistake installs the profile beside it.
+`roles=<n>/<N>` counts the roles the engine reads at run time (see Roles below) that the profile names shaders for, of all of them; a role the profile leaves empty is a feature the run loses. The launcher shows the line and, without a profile loaded, greys the options that need one. **Load title profile…** runs `victory title-profile install <profile> <executable>`. The chosen profile and its table files are checked first (found, a plain file of a size a table file may be, hashing as the profile says), and nothing is written if one is missing or malformed. Then they are copied into place 2 under the names the profile gives, whatever names they had (a renamed download is found by its hash). The command then prints the same line. Picking `bcpack-tables.bin` by mistake installs the profile beside it.
+
+The install also checks the **roles the engine reads at run time** (see Roles): for each one the profile names no shader for, it prints `role <name> is empty: <what that costs>` and refuses the install, with the folder that is there untouched and a non-zero exit code. `--allow-empty-roles` installs such a profile anyway, the same lines said first; a profile that names all of them installs as before. This is the `face_shapes` lesson: a missing role is not an error line in a log but a lost frame, so it is said when the profile is installed, not when the character has no face.
 
 The install swaps folders: the files are written to `<folder>.new-<pid>` beside the folder, the folder that was there is renamed to `<folder>.old-<pid>`, the new one renamed into its place, and the old one deleted. A run that starts meanwhile reads the old install whole or the new one whole, never one download's `profile.toml` beside the other's tables. The swap is two renames, not one: between them the folder does not exist, and a run that looks in that moment finds no profile and runs without one (the next start finds the new install). A failed install removes `<folder>.new-<pid>` and leaves the previous folder as it was. If the swap itself fails and the previous folder cannot be renamed back, it stays beside the target as `<folder>.old-<pid>` and the error says where; that name is not a place a profile is looked for in, so the folder is dead weight until the next install removes it. (The two `<pid>` folders are never places a profile is looked for in, whatever the folder they stand beside, and a leftover of any process is removed by the next install.)
 
@@ -78,7 +80,7 @@ replace = "b8 {rate:u32} .. 90" # a template: hex bytes, `..` keeps a byte, {val
 
 [[place]]                       # an offset read while running (diagnostics), never written
 name = "some_place"
-offset = 0x5678                 # or value = 0x48, a number
+offset = 0x5678                 # or value = 0x48, a number; a reader checks the offset and its width against the image's size before it reads
 
 [[shader]]
 role = "bake"                   # what the engine does with it
@@ -136,7 +138,7 @@ A group writes every one of its sites each time it is applied, whatever the valu
 
 ## Roles
 
-A role names what the engine does with a shader, never what the title calls it. Each role's shaders are told in one way only: by the engine's **hash** of the program (the 16 hex digits the frame listings print), by its container's **digest**, or by its **name** (`name_len` and `name_fnv`). A shader told in another way could never be matched; it is left out with a line.
+A role names what the engine does with a shader, never what the title calls it. Each role's shaders are told in one way only: by the engine's **hash** of the program (the 16 hex digits the frame listings print), by its container's **digest**, or by its **name** (`name_len` and `name_fnv`). A shader told in another way could never be matched; it is left out with a line. A name is at least 3 bytes (the `CS_` prefix itself is shorter), and the FNV-1a of the empty name (`cbf29ce484222325`) is refused: either would match the prefix at every position of every program, so the role would name everything.
 
 | Role | Told by | The engine… |
 |---|---|---|
@@ -165,13 +167,36 @@ A role names what the engine does with a shader, never what the title calls it. 
 
 Translator roles: `scene_kernel_64`, `wave_wide`, `wave_wide_refused`, `meet_lowering`, `tile_list_append`, `tiled_light_writers`, `tile_list_local_plain`, `shadow_rays`, `lds_unbounded`.
 
+### The roles the engine reads at run time
+
+These are the roles whose absence is not a switch but a loss: the engine asks for one while the title runs, and a profile that names no shader for it turns a feature off silently. An install prints each one a profile leaves empty and refuses it unless `--allow-empty-roles` is given (above), and a run says them at info (`roles=<n>/<N>` on its profile lines counts the profile against this list). This is [`victory_profile::LOAD_BEARING_ROLES`], which is where the list and these words live.
+
+| Role | What a profile that leaves it empty costs |
+|---|---|
+| `bake` | the textures a bake's pixel shaders pick by index are not uploaded before they draw, and their pipelines are not made at creation |
+| `bake_geometry` | pixel shaders of a bake are not caught by its geometry stage, so their textures are not uploaded |
+| `face_shapes` | the character's face is lost for the scene: its blend-shape program is not made at first use, and its once-only dispatch is dropped |
+| `interface_composite` | frame generation cannot tell the picture before the interface apart, so the interface is generated too |
+| `scene_input` | a first-scene producer is made when the first frame needs it, and that frame can miss it |
+| `leave_out` | no pipeline of the role is left out: all of them are made and compiled |
+| `lds_unbounded` | the programs keep their shared-memory bounds checks instead of the title's own reads |
+| `rt_resolve` | hit resolves are not left out while ray tracing is skipped, and clog the cold compile queue |
+| `probe_ray_activation` | ray activation is not left out while probe rays are skipped, and screens take a magenta cast |
+| `ambient.resolve` | the stand-in for indirect light has no reflection resolve input |
+| `ambient.radiance` | the stand-in for indirect light has no radiance input |
+| `ambient.air` | the stand-in for indirect light has no air input |
+| `ambient.miss` | the stand-in for indirect light has no miss input |
+| `water.leave_out` | `VICTORY_WATER_LEAVE_OUT=1` leaves nothing out: the water programs run |
+
+The translator's roles above are switches by design (their absence is the default translation, and the run says when one is not used) except `lds_unbounded`, which the engine also asks for at run time and which is in the list above; `pass.*` feeds a diagnostics census, and `early_pipeline` and `cull_census` are read by nothing in this version, so none of those others is in the list.
+
 The translator roles and the code patches decide how shaders are translated. The profile's translation key (a digest of those alone, with the format number) is part of the shader cache's key, so a profile that changes a translation translates anew, and one that changes only other roles does not. The run and the shader commands (`victory shaders`, `victory warm`) read the same profile in the same way. The run logs the shaders per role it read (`title profile: shaders per role`).
 
 A role the engine does not know is left out with a line, not an error. A `[[code_patch]]` given by hash is read, said, and never applied, because code patches are matched by digest.
 
 ## Refusals
 
-- **Another executable:** used for its roles and tables only (see above), or refused whole with `VICTORY_PROFILE_ANY_EXE=0`.
+- **Another executable:** used for its roles and tables only (see above), or refused whole with `VICTORY_PROFILE_ANY_EXE=0` (`off`, `false`, `no`).
 - **Another format number:** the whole profile is refused (read before the rest, so a newer format with new keys is said as such).
 - **Patch sites that overlap**, in one group or in two: the whole profile is refused.
 - **A table file that is not a plain name** (a folder, a drive, a stream): the whole profile is refused.
@@ -180,6 +205,7 @@ A role the engine does not know is left out with a line, not an error. A `[[code
 - **A patch group whose stock bytes differ** at any of its sites (or cannot be read): the group is skipped whole; nothing of it is written. Other groups are checked on their own.
 - **A table whose file is missing, hashes otherwise, is not a plain file or is over 256 MiB:** that table is refused, and the launcher's line says `tables=missing:<name>` with the reason in parentheses when there is one (`pipelines(over-cap)`); the feature that needs it is off (for `bcpack`, see the BCPack table file above). One such candidate beside the profile does not end the search: a renamed copy of the file that hashes right is still found.
 - **A malformed entry:** the whole profile is refused, with the entry named.
+- **A role the engine reads at run time that the profile names no shader for:** the install prints each and refuses (`--allow-empty-roles` installs it anyway); a run that was not installed through this build says them at info. A name shorter than 3 bytes, or the FNV-1a of the empty name, refuses the profile whole (it would name every program).
 
 Every line says file names and hashes, never title words.
 

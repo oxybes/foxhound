@@ -263,10 +263,11 @@ fn field(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").replace(" | ", " / ").replace('|', "/")
 }
 
-/// How many of the engine's roles ([`victory_profile::ROLES`], a family
-/// counting once) the profile names shaders for, of how many.
+/// How many of the roles the engine reads at run time
+/// ([`victory_profile::LOAD_BEARING_ROLES`]) the profile names shaders for, of
+/// how many: the `roles=<n>/<N>` field.
 fn roles_of(report: &victory_profile::Report) -> (usize, usize) {
-    (report.roles, victory_profile::ROLES.len())
+    (report.roles, victory_profile::LOAD_BEARING_ROLES.len())
 }
 
 /// The one-line answer for the launcher (it takes the line that starts with
@@ -324,16 +325,19 @@ pub(crate) fn status_line(exe: &Path, hash: &[u8; 32]) -> String {
 }
 
 /// The run's profile state in one line, for the log whatever its filter:
-/// `PROFILE loaded <file> | groups=<a,b> | roles=<n> | profile_blake3=<16 hex> | bcpack=ok|missing`
-/// (and ` | exe=differs`), or `PROFILE not-loaded | bcpack=ok|missing`. After [`load`].
+/// `PROFILE loaded <file> | groups=<a,b> | roles=<n>/<N> | profile_blake3=<16 hex> | bcpack=ok|missing`
+/// (and ` | exe=differs`), or `PROFILE not-loaded | bcpack=ok|missing`. After
+/// [`load`]. `<N>` is [`victory_profile::LOAD_BEARING_ROLES`]: the roles the
+/// engine reads at run time, which an install of this build checks.
 pub(crate) fn run_line(bcpack: bool) -> String {
     let bcpack = if bcpack { "ok" } else { "missing" };
     match victory_profile::get() {
         Some(p) => format!(
-            "PROFILE loaded {} | groups={} | roles={} | profile_blake3={} | bcpack={bcpack}{}",
+            "PROFILE loaded {} | groups={} | roles={}/{} | profile_blake3={} | bcpack={bcpack}{}",
             field(&p.file().display().to_string()),
             p.group_names().join(","),
-            p.role_counts().len(),
+            victory_profile::named_load_bearing(p),
+            victory_profile::LOAD_BEARING_ROLES.len(),
             &victory_profile::hex_of(p.digest())[..16],
             if p.exe_differs() { " | exe=differs" } else { "" }
         ),
@@ -362,16 +366,23 @@ fn picked_profile(chosen: &Path) -> PathBuf {
 
 /// Installs the profile `chosen` for the executable hashing to `hash`, with
 /// a BCPack table file beside it that the profile does not name (copied as
-/// `bcpack-tables.bin`).
+/// `bcpack-tables.bin`). A profile that names no shader for a role the engine
+/// reads at run time is refused, or with `allow_empty_roles` installed anyway;
+/// the roles it leaves empty are returned.
 ///
-/// Both go into the same new folder before it is swapped into place (see
+/// Both files go into the same new folder before it is swapped into place (see
 /// [`victory_profile::install_file_then`]): the previous order wrote the
 /// profile first and this file after, so a run could find one download's
 /// profile beside another's table.
-fn install(chosen: &Path, hash: &[u8; 32]) -> Result<PathBuf, String> {
-    let into = victory_profile::installed_place(hash).ok_or("LOCALAPPDATA is not set")?;
+fn install(
+    chosen: &Path,
+    hash: &[u8; 32],
+    allow_empty_roles: bool,
+) -> Result<(PathBuf, Vec<(&'static str, &'static str)>), victory_profile::Refused> {
+    let into = victory_profile::installed_place(hash)
+        .ok_or_else(|| victory_profile::Refused::Unreadable("LOCALAPPDATA is not set".into()))?;
     let chosen = picked_profile(chosen);
-    let dir = victory_profile::install_file_then(&chosen, hash, &into, |staged, text| {
+    victory_profile::install_file_then_with(&chosen, hash, &into, allow_empty_roles, |staged, text| {
         let names_bcpack = Profile::parse_with(text, staged, hash, true).ok().is_some_and(|p| p.table_entry("bcpack").is_some());
         if names_bcpack {
             return Ok(());
@@ -385,8 +396,6 @@ fn install(chosen: &Path, hash: &[u8; 32]) -> Result<PathBuf, String> {
         }
         Ok(())
     })
-    .map_err(|e| e.to_string())?;
-    Ok(dir)
 }
 
 /// `victory title-profile status|install`, for the launcher: one `PROFILE`
@@ -402,11 +411,24 @@ pub(crate) fn command(action: crate::ProfileAction) -> anyhow::Result<()> {
             Ok((exe, hash)) => println!("{}", status_line(&exe, &hash)),
             Err(e) => println!("PROFILE refused {} | {}", field(&format!("the title's executable: {e}")), field(&exe.display().to_string())),
         },
-        crate::ProfileAction::Install { profile, exe } => {
+        crate::ProfileAction::Install { profile, exe, allow_empty_roles } => {
             let (exe, hash) = hashed(&exe)?;
-            match install(&profile, &hash) {
-                Ok(_) => println!("{}", status_line(&exe, &hash)),
-                Err(e) => println!("PROFILE refused {} | {}", field(&e), field(&profile.display().to_string())),
+            match install(&profile, &hash, allow_empty_roles) {
+                Ok((_, empty)) => {
+                    for (role, why) in &empty {
+                        println!("role {role} is empty: {why}");
+                    }
+                    println!("{}", status_line(&exe, &hash));
+                }
+                Err(victory_profile::Refused::EmptyRoles(empty)) => {
+                    for (role, why) in &empty {
+                        println!("role {role} is empty: {why}");
+                    }
+                    let refused = victory_profile::Refused::EmptyRoles(empty);
+                    println!("PROFILE refused {} | {}", field(&refused.to_string()), field(&profile.display().to_string()));
+                    anyhow::bail!("nothing was installed: {refused}");
+                }
+                Err(e) => println!("PROFILE refused {} | {}", field(&e.to_string()), field(&profile.display().to_string())),
             }
         }
         #[cfg(windows)]
@@ -486,7 +508,7 @@ mod tests {
         let want = format!(
             "PROFILE loaded {} | groups= | tables=ok | roles=1/{} | bcpack=missing | file={}",
             dir.path().display(),
-            victory_profile::ROLES.len(),
+            victory_profile::LOAD_BEARING_ROLES.len(),
             dir.path().join(victory_profile::FILE).display()
         );
         assert_eq!(loaded, want);
@@ -511,6 +533,34 @@ mod tests {
         std::fs::write(dir.path().join(victory_profile::FILE), "format = 1\n[image\n").unwrap();
         let refused = status_line(&exe, &hash);
         assert!(refused.starts_with("PROFILE refused ") && refused.lines().count() == 1, "{refused}");
+    }
+
+    #[test]
+    fn the_run_line_counts_the_roles_the_engine_reads_at_run_time() {
+        // Every role the engine reads at run time, named: the line counts the
+        // profile against that list, not against every role the engine knows.
+        let text = format!(
+            "format = 1\n[image]\nblake3 = \"{}\"\n{}",
+            victory_profile::hex_of(&[1u8; 32]),
+            victory_profile::LOAD_BEARING_ROLES
+                .iter()
+                .enumerate()
+                .map(|(i, (role, _))| {
+                    if role.starts_with("ambient.") || *role == "rt_resolve" || *role == "probe_ray_activation" {
+                        format!("[[shader]]\nrole = \"{role}\"\nname_len = 12\nname_fnv = \"{i:016x}\"\n")
+                    } else {
+                        format!("[[shader]]\nrole = \"{role}\"\nhash = \"{i:016x}\"\n")
+                    }
+                })
+                .collect::<String>()
+        );
+        let profile = Profile::parse(&text, Path::new("."), &[1u8; 32]).unwrap();
+        victory_profile::install(Some(profile));
+        let all = victory_profile::LOAD_BEARING_ROLES.len();
+        let line = run_line(true);
+        assert!(line.contains(&format!("roles={all}/{all}")), "{line}");
+        assert!(line.contains("profile_blake3=") && line.ends_with(" | bcpack=ok"), "{line}");
+        assert!(victory_profile::empty_load_bearing(victory_profile::get().unwrap()).is_empty(), "{line}");
     }
 
     #[test]
