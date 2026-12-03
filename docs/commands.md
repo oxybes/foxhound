@@ -164,7 +164,7 @@ such switch, so changing one translates again (a few minutes, once).
 | `VICTORY_AMBIENT_SHAPE` | off | `1`: without the profile's names, the light estimate looks for its passes by the places their tables bind (untrusted: checked against the profile's names it found other programs) |
 | `VICTORY_AMBIENT_FILTER` | `1` | the probe filter of the light estimate (magenta and deep blue); `2`: also neon green, 0.8.3's default |
 | `VICTORY_BCPACK_NEUTRAL` | on | without a BCPack table file, packed textures are filled with flat blocks of their kind; `0`: the requests fail, as before |
-| `VICTORY_PROFILE_ANY_EXE` | on | a title profile made for another copy of the executable keeps its roles and tables and drops its patch groups; `0`: refused |
+| `VICTORY_PROFILE_ANY_EXE` | on | a title profile made for another copy of the executable keeps its roles and tables and drops its patch groups; `0` (`off`, `false`, `no`): refused |
 | `VICTORY_LAUNCHER_DIR` | set by the launcher | the launcher's folder, one of the places a title profile and table file are looked for |
 | `VICTORY_INTERFACE_CANVAS` | on with a profile that has the group | at a 16:9 output under 3840x2160 the interface keeps the console's 4K canvas (docs/title-profile-format.md); `0`: laid out at the output's size, larger |
 | `VICTORY_DISPLAY_MODE` | the output | `WxH`: the display mode reported to the program; `monitor`: the primary display's mode in pixels |

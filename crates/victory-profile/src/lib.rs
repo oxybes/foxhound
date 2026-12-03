@@ -71,13 +71,14 @@ macro_rules! role_lists {
 
         /// The roles the engine reads at run time whose absence loses nothing
         /// a profile can supply: an install and a run name each with its cost
-        /// and go on. `lds_unbounded` is set for this title by no switch (the
-        /// old tree's `VICTORY_LDS_BOUNDS` was never set by our launcher, the
-        /// current tree has `VICTORY_LDS_UNBOUNDED` at `emit/lower.rs`), and
-        /// its 25 program hashes are private to upstream's profile, so a
-        /// profile cannot be expected to fill it; `probe_ray_activation` is
-        /// read only when `VICTORY_ACTIVATE_RAYS=0`, which nothing sets
-        /// (`pipeline/make.rs`).
+        /// and go on. `lds_unbounded` is read in a normal run
+        /// (`shader_cache.rs`, where `VICTORY_LDS_UNBOUNDED` is on unless it
+        /// is `0`); leaving it empty keeps the programs' shared-memory bounds
+        /// checks, the conservative behaviour. We cannot fill it because its
+        /// 25 program hashes are private to upstream's profile, so it stays
+        /// report-only for that reason, not because the role is unread.
+        /// `probe_ray_activation` is read only when `VICTORY_ACTIVATE_RAYS=0`,
+        /// which nothing sets (`pipeline/make.rs`).
         pub const REPORT_ONLY_ROLES: &[(&str, &str)] = &[$(($prole, $pcost)),*];
 
         /// Both lists: the engine's role count, what `roles=<n>/<N>` counts a
@@ -103,7 +104,7 @@ role_lists! {
         ("water.leave_out", "VICTORY_WATER_LEAVE_OUT=1 leaves nothing out: the water programs run"),
     report:
         ("lds_unbounded", "the programs keep their shared-memory bounds checks instead of the title's own reads"),
-        ("probe_ray_activation", "ray activation is not left out while probe rays are skipped, and screens take a magenta cast"),
+        ("probe_ray_activation", "the activation pass keeps running with VICTORY_ACTIVATE_RAYS=0, which is the safe side: leaving it out is what took screens a magenta cast"),
 }
 
 /// The roles that decide how a shader is translated: they, and the code
@@ -526,10 +527,11 @@ fn shader_id(role: &str, hash: Option<&str>, digest: Option<&str>, name_len: Opt
             if fnv.len() != 16 {
                 return Err(bad("name_fnv is not 16 hex digits"));
             }
-            // Short names are the `CS_` prefix itself: a length of 0 (or 1, 2)
-            // would match the prefix at every position of every program.
-            if len < 3 {
-                return Err(bad("name_len is less than 3: such a name matches the CS_ prefix of every program"));
+            // A name of three bytes is the `CS_` prefix itself, and shorter
+            // ones are prefixes of it: each would match the prefix at every
+            // position of every program, so the role would name every program.
+            if len <= 3 {
+                return Err(bad("name_len is 3 or less: such a name matches the CS_ prefix of every program"));
             }
             let fnv = u64::from_str_radix(fnv, 16).map_err(|_| bad("name_fnv"))?;
             if fnv == EMPTY_NAME_FNV {
@@ -1804,7 +1806,7 @@ blake3 = "{}"
     }
 
     #[test]
-    fn a_name_shorter_than_three_or_the_empty_names_hash_is_refused() {
+    fn a_name_of_three_bytes_or_the_empty_names_hash_is_refused() {
         let (dir, _, hash, text) = setup();
         let name = |len: &str, fnv: &str| {
             text.replacen(
@@ -1813,16 +1815,17 @@ blake3 = "{}"
                 1,
             )
         };
-        // A name of length 0 (or 1, 2) matches the `CS_` prefix at every
-        // position of every program: it would make the role name everything.
-        for len in ["0", "1", "2"] {
+        // A name of length 0 to 3 matches the `CS_` prefix at every position
+        // of every program (length 3 is the prefix itself): it would make the
+        // role name everything.
+        for len in ["0", "1", "2", "3"] {
             assert!(matches!(Profile::parse(&name(len, "5555555555555555"), dir.path(), &hash), Err(Refused::Entry(_))), "{len}");
         }
         // The empty name's FNV-1a is refused whatever the length says.
         assert!(matches!(Profile::parse(&name("12", "cbf29ce484222325"), dir.path(), &hash), Err(Refused::Entry(_))));
-        // Three characters is a name.
-        let p = Profile::parse(&name("3", "5555555555555555"), dir.path(), &hash).unwrap();
-        assert_eq!(p.shaders("ambient.depth"), &[ShaderId::Name { len: 3, fnv: 0x5555_5555_5555_5555 }]);
+        // Four characters is a name.
+        let p = Profile::parse(&name("4", "5555555555555555"), dir.path(), &hash).unwrap();
+        assert_eq!(p.shaders("ambient.depth"), &[ShaderId::Name { len: 4, fnv: 0x5555_5555_5555_5555 }]);
     }
 
     #[test]
@@ -2444,7 +2447,10 @@ blake3 = "{}"
         assert_eq!(names(REFUSE_EMPTY_ROLES), refuse);
         assert_eq!(names(REPORT_ONLY_ROLES), report);
         assert_eq!(names(LOAD_BEARING_ROLES), refuse.iter().chain(report.iter()).copied().collect::<Vec<_>>());
-        assert_eq!(LOAD_BEARING_ROLES.len(), REFUSE_EMPTY_ROLES.len() + REPORT_ONLY_ROLES.len());
+        assert!(
+            REFUSE_EMPTY_ROLES.iter().all(|(role, _)| !REPORT_ONLY_ROLES.iter().any(|(other, _)| other == role)),
+            "a role is in both lists"
+        );
         assert!(LOAD_BEARING_ROLES.iter().all(|(_, why)| !why.is_empty()));
     }
 

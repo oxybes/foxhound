@@ -748,7 +748,7 @@ fn settings_dump(base: usize, size: usize) {
         .split(',')
         .filter_map(|p| p.split_once(':'))
         .filter_map(|(at, value)| Some((hex(at)? as usize, u32::try_from(hex(value)?).ok()?)))
-        .filter(|&(at, _)| at + 4 <= SETTINGS_BYTES)
+        .filter(|&(at, _)| at.checked_add(4).is_some_and(|end| end <= SETTINGS_BYTES))
         .collect();
     if file.is_none() && sets.is_empty() {
         return;
