@@ -6488,9 +6488,11 @@ impl<'a> Lower<'a> {
     /// be the console's), a group without whole quads (fewer than four
     /// threads, or a size that is not a multiple of four: a group of six has a
     /// half-filled tail quad, and `quadOp` on lanes 4 and 5 reads lanes 6 and
-    /// 7, which do not exist, so their ddy is undefined), or a block reached
-    /// through a per-lane branch (the lanes across it are not this lane's
-    /// neighbours in the group but run other code).
+    /// 7, which are the next group's threads, not this quad's - and where the
+    /// tail quad straddles a host wave they are another wave's lanes that no
+    /// read reaches - so their ddy is undefined), or a block reached through a
+    /// per-lane branch (the lanes across it are not this lane's neighbours in
+    /// the group but run other code).
     ///
     /// The difference is taken toward the lane the quad operation returns, so
     /// the two lanes of a pair get opposite signs: the sampler takes the
@@ -6513,10 +6515,17 @@ impl<'a> Lower<'a> {
             return None;
         }
         // The gates [`Self::cross_lane`] applies to a quad operation in a
-        // compute program. It is not called: with no gradients the sample
-        // keeps level 0, and it need not pay for wave operations.
+        // compute program are met here: the stage is not mesh, the thread
+        // group is known and holds whole quads, and `cur_ir` is a block in
+        // `lane_blocks`, so every lane of the wave runs it. They are asserted
+        // rather than only returned on, so that no later reordering of the
+        // checks above breaks them silently. `console_lanes` is deliberately
+        // not among them: an unrelabelled compute program's quad is a quad of
+        // its own threads too, so it is legitimately false here. `cross_lane`
+        // is not called: with no gradients the sample keeps level 0, and it
+        // need not pay for wave operations.
         debug_assert!(
-            self.s.mesh.is_none() && self.s.threads.is_some(),
+            group % 4 == 0 && self.cur_ir < self.lane_blocks.len(),
             "cross_lane's gates and the sample's gradients disagree"
         );
         let c = self.cur;

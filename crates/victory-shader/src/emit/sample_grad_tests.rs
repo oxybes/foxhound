@@ -259,10 +259,39 @@ fn a_compute_sample_reads_its_gradients_from_the_lanes_across() {
     }
 }
 
+/// Asserts that a program over a group of `threads` takes the grad form and
+/// makes the four across reads of one quad: x for u and v, then y.
+fn assert_one_quad_takes_the_grad_form(threads: [u32; 3]) {
+    let l = lowered(&compute_sample(threads));
+    assert!(declares(&l, "dx.op.sampleGrad.f32"), "{threads:?}: {:?}", functions(&l));
+    assert!(declares(&l, "dx.op.quadOp.f32"), "{threads:?}: {:?}", functions(&l));
+    assert!(!declares(&l, "dx.op.sampleLevel.f32"), "{threads:?}: {:?}", functions(&l));
+    assert!(l.wave_ops, "the lane reads are wave operations");
+    assert_eq!(l.quad_reads, [0, 0, 1, 1], "{threads:?}: across x for u and v, then across y");
+}
+
+/// Four threads are one quad: the smallest group that still has whole quads
+/// takes the grad form.
+#[test]
+fn four_threads_are_one_quad_and_take_the_grad_form() {
+    assert_one_quad_takes_the_grad_form([4, 1, 1]);
+}
+
+/// A `[2, 2, 1]` group is the ideal 2x2 quad - the case a size check that
+/// rounded up to eight, or compared with `>=` instead of `% 4 != 0`, would
+/// wrongly drop. Its reads pair the lanes of the quad: across x for 0/1 and
+/// 2/3 with u and v, then across y for 0/2 and 1/3.
+#[test]
+fn a_two_by_two_group_takes_the_grad_form() {
+    assert_one_quad_takes_the_grad_form([2, 2, 1]);
+}
+
 /// A wave64 group of 64 threads on a host of 32-lane waves relabels the lanes
-/// (`thread_id`) and still takes the grad form; its quad operations pair the
-/// lanes of a quad (the across reads in x, then in y), not lanes 31 and 32
-/// across a host wave boundary.
+/// (`thread_id`) and still takes the grad form; its derivatives are the four
+/// across reads of a quad, in x for u and v and then in y, in that order. The
+/// kinds the test records do not say which lanes a read pairs - whether a pair
+/// stays inside a host wave is the relabelling's work, and `wave_size` only
+/// shows the 32-lane wave it runs as.
 #[test]
 fn a_wave64_group_of_64_takes_the_grad_form_from_its_quads() {
     let was = TEST_HOST_WAVE.replace(Some(32));
@@ -298,8 +327,9 @@ fn the_switch_keeps_the_level_zero_sample() {
 }
 
 /// A group without a whole quad has no neighbours to read: level 0 stays.
-/// Six threads leave a half-filled tail quad (lanes 4 and 5 would read lanes
-/// 6 and 7, which do not exist).
+/// Six threads leave a half-filled tail quad: lanes 4 and 5 would read lanes
+/// 6 and 7, which are the next group's threads, so their ddy would be other
+/// work's and not this quad's.
 #[test]
 fn a_group_without_a_quad_keeps_the_level_zero_sample() {
     for threads in [[1, 1, 1], [6, 1, 1]] {
