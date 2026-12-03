@@ -95,6 +95,10 @@ pub(crate) struct Lowered {
     /// IR blocks where a group barrier was emitted in place of a meet.
     #[cfg(test)]
     pub group_sync_blocks: Vec<usize>,
+    /// The module's functions, declarations included: the `dx.op` intrinsics
+    /// the program calls (tests).
+    #[cfg(test)]
+    pub functions: Vec<String>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -505,6 +509,10 @@ struct Lower<'a> {
     wave_all: Vec<bool>,
     /// IR blocks every thread of the group runs ([`every_thread_blocks`]).
     group_all: Vec<bool>,
+    /// IR blocks every lane of the wave runs ([`all_lane_blocks`]), for the
+    /// samples that take their derivatives from the neighbouring lanes; empty
+    /// where the exits are not followed.
+    lane_blocks: Vec<bool>,
     /// The block after the last meet, where one split the current block.
     sync_block: usize,
     #[cfg(test)]
@@ -1596,6 +1604,8 @@ thread_local! {
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's choice for [`filter_3d_on`], for its thread only.
     pub(super) static TEST_FILTER_3D: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`sample_grad_on`], for its thread only.
+    pub(super) static TEST_SAMPLE_GRAD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_FILTER_3D=1`: a level-0 sample of a 3D texture with an immediate
@@ -1617,6 +1627,23 @@ fn filter_3d_on() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_FILTER_3D").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_SAMPLE_GRAD=0`: a `sample` outside a pixel shader reads level 0
+/// again, as it did before, instead of taking its derivatives from the
+/// neighbouring lanes of its quad and sampling with `sampleGrad`. On by
+/// default: on the console such a sample has derivatives like any other, and
+/// level 0 is what leaves the sky, the screen-space reflections and the
+/// occlusion resolves shimmering (their footprints are several texels wide,
+/// so they read a level far from the one the screen asks for). Part of the
+/// translation: the shader cache keys on it, so an A/B needs no rebuild.
+fn sample_grad_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SAMPLE_GRAD.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLE_GRAD").is_none_or(|v| v != "0"))
 }
 
 /// Whether immediate sampler words filter linearly in both directions
@@ -2498,6 +2525,14 @@ impl<'a> Lower<'a> {
             meet_refuse: None,
             wave_all,
             group_all,
+            lane_blocks: if sample_grad_on()
+                && x.native.stage == HwStage::Cs
+                && insts().any(|i| matches!(i.name(), "image_sample" | "image_sample_o" | "image_sample_cl"))
+            {
+                all_lane_blocks(x.st).unwrap_or_default()
+            } else {
+                Vec::new()
+            },
             sync_block: 0,
             #[cfg(test)]
             group_barriers: 0,
@@ -3250,6 +3285,8 @@ impl<'a> Lower<'a> {
             root_cbvs,
             root_srvs,
             root_uavs,
+            #[cfg(test)]
+            functions: self.s.m.function_names().map(str::to_owned).collect(),
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
@@ -6416,6 +6453,58 @@ impl<'a> Lower<'a> {
             });
         }
         r.unwrap_or(x)
+    }
+
+    /// `x` of the lane across this one in the quad, in x (`kind` 0) or in y
+    /// (`kind` 1): the neighbour a sample outside a pixel shader takes its
+    /// derivative from, as the console's quad does.
+    fn quad_across(&mut self, x: V, kind: u8) -> V {
+        self.s.flags |= flags::WAVE_OPS;
+        let c = self.cur;
+        let f32t = self.s.t.f32;
+        let kind = self.s.m.i8(kind);
+        self.s.op(c, "quadOp.f32", Attr::NoUnwind, f32t, 123, &[x, kind])
+    }
+
+    /// The derivatives of the first `n` of the sampled coordinates `cs`, dFdx
+    /// then dFdy, from the neighbouring lanes of this lane's quad: what a
+    /// `sample` outside a pixel shader has none of its own ([`sample_grad_on`]).
+    /// A compute program's lanes are its threads in group order, so a lane of
+    /// the quad is a neighbouring thread and the read is the console's. None
+    /// where the lanes cannot be read and the caller keeps level 0: a stage
+    /// without lanes (vertex, geometry), a mesh program (host lanes need not
+    /// be the console's), a group of fewer than four threads (no whole quad),
+    /// or a block reached through a per-lane branch (the lanes across it are
+    /// not this lane's neighbours in the group but run other code).
+    ///
+    /// The difference is taken toward the lane the quad operation returns, so
+    /// the two lanes of a pair get opposite signs: the sampler takes the
+    /// gradients' lengths, which are the same.
+    fn sample_gradients(&mut self, cs: &[V], n: usize) -> Option<Vec<V>> {
+        if !sample_grad_on() || self.s.pixel || self.s.mesh.is_some() {
+            return None;
+        }
+        let threads = self.s.threads?;
+        if threads.iter().product::<u32>() < 4 {
+            return None;
+        }
+        if !self.lane_blocks.get(self.cur_ir).copied().unwrap_or(false) {
+            return None;
+        }
+        let c = self.cur;
+        // Three gradients per axis whatever the dimension, as `sampleGrad`
+        // takes them (the unused ones are undefined).
+        let u = self.s.m.undef(self.s.t.f32);
+        let mut g = vec![u; 6];
+        for k in 0..n {
+            let across = self.quad_across(cs[k], 0);
+            g[k] = self.s.m.bin(c, Bin::Sub, across, cs[k]);
+        }
+        for k in 0..n {
+            let across = self.quad_across(cs[k], 1);
+            g[3 + k] = self.s.m.bin(c, Bin::Sub, across, cs[k]);
+        }
+        Some(g)
     }
 
     /// `x` in the first lane of this host wave where `guard` holds, and whether it has such a
@@ -13170,20 +13259,28 @@ impl<'a> Lower<'a> {
                 last_r
             };
             match op {
-                // Outside a pixel shader there are no screen derivatives:
-                // the validator refuses `sample` there ("features
+                // Outside a pixel shader the host has no screen derivatives,
+                // and the validator refuses `sample` there ("features
                 // incompatible with the shader stage": 730 compute programs,
-                // among them the G-buffer resolves and the sky), and what a
-                // driver does with it is its own affair.
-                // shortcut: such a sample reads level 0 (a bias: that
-                // level). The console takes derivatives from neighbouring
-                // lanes there; compute them from the lanes if a resolve
-                // shows the wrong mip.
-                60 if !self.s.pixel => {
-                    args.extend(&os);
-                    args.push(self.s.m.f32(0));
-                    call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
-                }
+                // among them the G-buffer resolves and the sky). The console
+                // takes the derivatives from the neighbouring lanes of the
+                // quad, so a compute sample takes them from its lanes too and
+                // samples with `sampleGrad` ([`Self::sample_gradients`]).
+                // Where the lanes cannot be read the sample keeps level 0, as
+                // it was ([`sample_grad_on`] off does that for every program).
+                60 if !self.s.pixel => match self.sample_gradients(&cs, spatial) {
+                    Some(g) => {
+                        args.extend(&os);
+                        args.extend(g);
+                        args.push(clamp);
+                        call_sample(self, "sampleGrad.f32", 63, &args, &mut gathered)
+                    }
+                    None => {
+                        args.extend(&os);
+                        args.push(self.s.m.f32(0));
+                        call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
+                    }
+                },
                 60 => {
                     if offset_word {
                         // DXIL wants immediate offsets in -8..=7 here; the

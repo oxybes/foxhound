@@ -97,6 +97,8 @@ mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
 mod rect;
+#[cfg(all(test, windows))]
+mod sample_grad_tests;
 mod sampler;
 mod shader;
 mod threading;

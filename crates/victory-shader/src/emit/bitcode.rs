@@ -344,6 +344,12 @@ impl Module {
         self.func_ids.contains_key(name)
     }
 
+    /// The names of the functions declared, in declaration order (tests).
+    #[cfg(test)]
+    pub fn function_names(&self) -> impl Iterator<Item = &str> {
+        self.funcs.iter().map(|f| f.name.as_str())
+    }
+
     pub fn function(&mut self, name: &str, ty: Ty, attr: Option<Attr>, body: bool) -> V {
         if let Some(&i) = self.func_ids.get(name) {
             return V::Func(i);
