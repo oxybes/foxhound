@@ -4,7 +4,7 @@
 //! host's own derivatives, and a group whose lanes cannot be read keeps level
 //! 0.
 
-use super::lower::TEST_SAMPLE_GRAD;
+use super::lower::{TEST_HOST_WAVE, TEST_SAMPLE_GRAD};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -72,12 +72,15 @@ fn lowered(native: &NativeProgram) -> super::lower::Lowered {
     l
 }
 
-/// `dxil.dll`, where there is one, checks the form against the stage.
+/// `dxil.dll`, where there is one, checks the form against the stage; without
+/// one, the check is skipped and says so.
 fn validate(l: &super::lower::Lowered) {
     if let Ok(mut v) =
         super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
     {
         v.validate(&mut l.dxil.clone()).expect("DXIL validation failed");
+    } else {
+        eprintln!("no dxil.dll; the validator check is skipped");
     }
 }
 
@@ -120,6 +123,77 @@ fn compute_sample(threads: [u32; 3]) -> NativeProgram {
         }),
         code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
     }
+}
+
+/// A console wave64 `image_sample` of 64 threads whose coordinates are the
+/// thread ids, so the lowering relabels them; a `ds_swizzle_b32` makes the
+/// program need the console's lanes (on a 32-lane host it runs as two waves
+/// of 32), and the sampled result goes to a raw UAV.
+fn wave64_sample() -> NativeProgram {
+    let mut words = vec![
+        0xBE81_0380, // s_mov_b32 s1, 0
+        0xBE83_0380, // s_mov_b32 s3, 0
+        0xF40C_0400,
+        0xFA00_0000, // s_load_dwordx8 s[16:23], s[0:1], 0: the 2D SRV
+        0xF408_0300,
+        0xFA00_0020, // s_load_dwordx4 s[12:15], s[0:1], 32: the output UAV
+        0xF408_0601,
+        0xFA00_0000, // s_load_dwordx4 s[24:27], s[2:3], 0: the sampler
+        0x7E1E_0280, // v15 = 0: output byte offsets
+        // ds_swizzle_b32 v3, v0: each lane of a group of 32 reads its own lane
+    ];
+    words.extend([0xD800_0000 | 0x35 << 18, 3 << 24]);
+    // image_sample, 2D, dmask xyzw, v[0:1] (the thread ids) -> v[10:13]
+    words.extend([0xF080_0F08, 0x00C4_0A00]);
+    // buffer_store_dword v10, v15, s[12:15], 0 offen
+    words.extend([0xE070_1000, 0x8003_0A0F]);
+    words.push(0xBF81_0000); // s_endpgm
+    let mut native = compute_sample([64, 1, 1]);
+    native.wave64 = true;
+    native.code = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    native
+}
+
+/// A 2D `image_sample` of 64 threads inside an `if` whose condition differs
+/// per lane (`s3 > v0`: the lanes below a root constant), its result stored to
+/// a raw UAV.
+fn branch_sample() -> NativeProgram {
+    let words = [
+        0xBE81_0380u32, // s_mov_b32 s1, 0
+        0xBE83_0380, // s_mov_b32 s3, 0
+        0xF40C_0400,
+        0xFA00_0000, // s_load_dwordx8 s[16:23], s[0:1], 0: the 2D SRV
+        0xF408_0300,
+        0xFA00_0020, // s_load_dwordx4 s[12:15], s[0:1], 32: the output UAV
+        0xF408_0601,
+        0xFA00_0000, // s_load_dwordx4 s[24:27], s[2:3], 0: the sampler
+        0x7E1E_0280, // v15 = 0: output byte offsets
+        0x7D88_0003, // v_cmp_gt_u32 vcc, s3, v0: the lanes below the root constant
+        0xBE8A_3C6A, // s_and_saveexec_b32 s10, vcc_lo (clear of both descriptors)
+        0xBF88_0004, // s_cbranch_execz past the sample and its store
+        0xF080_0F08,
+        0x00C4_0A00, // image_sample v[10:13], v[0:1], s[16:23], s[24:27]
+        0xE070_1000,
+        0x8003_0A0F, // buffer_store_dword v10, v15, s[12:15], 0 offen
+        0xBEFE_030A, // s_mov_b32 exec_lo, s10
+        0xBF81_0000, // s_endpgm
+    ];
+    let mut native = compute_sample([64, 1, 1]);
+    // The lane condition arrives in a root constant (s3, user data 3).
+    native.layout.push(RootParam {
+        root: RootType::Constants,
+        table_offset_dwords: 0,
+        sgprs: 1,
+        base_register: 0,
+        user_data: 3,
+        slot: 2,
+    });
+    native.io = StageIo::Cs(ComputeIo {
+        rsrc2: 4 << 1,
+        threads: [64, 1, 1],
+    });
+    native.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    native
 }
 
 /// A pixel shader sampling an implicit-level 2D texture and exporting it.
@@ -185,6 +259,35 @@ fn a_compute_sample_reads_its_gradients_from_the_lanes_across() {
     }
 }
 
+/// A wave64 group of 64 threads on a host of 32-lane waves relabels the lanes
+/// (`thread_id`) and still takes the grad form; its quad operations pair the
+/// lanes of a quad (the across reads in x, then in y), not lanes 31 and 32
+/// across a host wave boundary.
+#[test]
+fn a_wave64_group_of_64_takes_the_grad_form_from_its_quads() {
+    let was = TEST_HOST_WAVE.replace(Some(32));
+    let l = lowered(&wave64_sample());
+    TEST_HOST_WAVE.set(was);
+    // Two host waves of 32, each a 32-aligned run of console lanes: the
+    // relabelling path (`thread_id` through `console_thread`).
+    assert_eq!(l.wave_size, Some(32));
+    assert!(declares(&l, "dx.op.sampleGrad.f32"), "{:?}", functions(&l));
+    assert!(declares(&l, "dx.op.quadOp.f32"), "{:?}", functions(&l));
+    assert!(!declares(&l, "dx.op.sampleLevel.f32"), "{:?}", functions(&l));
+    assert_eq!(l.quad_reads, [0, 0, 1, 1], "across x for u and v, then across y");
+}
+
+/// A sample inside a per-lane branch writes different lanes at different
+/// rates, so the lanes across are other code: level 0 stays.
+#[test]
+fn a_sample_in_a_per_lane_branch_keeps_the_level_zero_sample() {
+    let l = lowered(&branch_sample());
+    assert!(declares(&l, "dx.op.sampleLevel.f32"), "{:?}", functions(&l));
+    assert!(!declares(&l, "dx.op.sampleGrad.f32"), "{:?}", functions(&l));
+    assert!(!declares(&l, "dx.op.quadOp.f32"), "{:?}", functions(&l));
+    assert!(l.quad_reads.is_empty(), "{:?}", l.quad_reads);
+}
+
 /// `VICTORY_SAMPLE_GRAD=0` keeps the level-0 sample the translation had.
 #[test]
 fn the_switch_keeps_the_level_zero_sample() {
@@ -194,13 +297,17 @@ fn the_switch_keeps_the_level_zero_sample() {
     assert!(!declares(&l, "dx.op.quadOp.f32"), "{:?}", functions(&l));
 }
 
-/// A group of one thread has no neighbours to read: level 0 stays.
+/// A group without a whole quad has no neighbours to read: level 0 stays.
+/// Six threads leave a half-filled tail quad (lanes 4 and 5 would read lanes
+/// 6 and 7, which do not exist).
 #[test]
 fn a_group_without_a_quad_keeps_the_level_zero_sample() {
-    let l = lowered(&compute_sample([1, 1, 1]));
-    assert!(declares(&l, "dx.op.sampleLevel.f32"), "{:?}", functions(&l));
-    assert!(!declares(&l, "dx.op.sampleGrad.f32"), "{:?}", functions(&l));
-    assert!(!declares(&l, "dx.op.quadOp.f32"), "{:?}", functions(&l));
+    for threads in [[1, 1, 1], [6, 1, 1]] {
+        let l = lowered(&compute_sample(threads));
+        assert!(declares(&l, "dx.op.sampleLevel.f32"), "{:?}", functions(&l));
+        assert!(!declares(&l, "dx.op.sampleGrad.f32"), "{:?}", functions(&l));
+        assert!(!declares(&l, "dx.op.quadOp.f32"), "{:?}", functions(&l));
+    }
 }
 
 /// A pixel shader's sample keeps the host's own derivatives.

@@ -99,6 +99,9 @@ pub(crate) struct Lowered {
     /// the program calls (tests).
     #[cfg(test)]
     pub functions: Vec<String>,
+    /// The `kind` of each quad read a sample's gradients took (tests).
+    #[cfg(test)]
+    pub quad_reads: Vec<u8>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -513,6 +516,9 @@ struct Lower<'a> {
     /// samples that take their derivatives from the neighbouring lanes; empty
     /// where the exits are not followed.
     lane_blocks: Vec<bool>,
+    /// The `kind` of each quad read a sample's gradients took (tests).
+    #[cfg(test)]
+    quad_reads: Vec<u8>,
     /// The block after the last meet, where one split the current block.
     sync_block: usize,
     #[cfg(test)]
@@ -2533,6 +2539,8 @@ impl<'a> Lower<'a> {
             } else {
                 Vec::new()
             },
+            #[cfg(test)]
+            quad_reads: Vec::new(),
             sync_block: 0,
             #[cfg(test)]
             group_barriers: 0,
@@ -3287,6 +3295,8 @@ impl<'a> Lower<'a> {
             root_uavs,
             #[cfg(test)]
             functions: self.s.m.function_names().map(str::to_owned).collect(),
+            #[cfg(test)]
+            quad_reads: self.quad_reads,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
@@ -6460,6 +6470,8 @@ impl<'a> Lower<'a> {
     /// derivative from, as the console's quad does.
     fn quad_across(&mut self, x: V, kind: u8) -> V {
         self.s.flags |= flags::WAVE_OPS;
+        #[cfg(test)]
+        self.quad_reads.push(kind);
         let c = self.cur;
         let f32t = self.s.t.f32;
         let kind = self.s.m.i8(kind);
@@ -6473,24 +6485,40 @@ impl<'a> Lower<'a> {
     /// the quad is a neighbouring thread and the read is the console's. None
     /// where the lanes cannot be read and the caller keeps level 0: a stage
     /// without lanes (vertex, geometry), a mesh program (host lanes need not
-    /// be the console's), a group of fewer than four threads (no whole quad),
-    /// or a block reached through a per-lane branch (the lanes across it are
-    /// not this lane's neighbours in the group but run other code).
+    /// be the console's), a group without whole quads (fewer than four
+    /// threads, or a size that is not a multiple of four: a group of six has a
+    /// half-filled tail quad, and `quadOp` on lanes 4 and 5 reads lanes 6 and
+    /// 7, which do not exist, so their ddy is undefined), or a block reached
+    /// through a per-lane branch (the lanes across it are not this lane's
+    /// neighbours in the group but run other code).
     ///
     /// The difference is taken toward the lane the quad operation returns, so
     /// the two lanes of a pair get opposite signs: the sampler takes the
     /// gradients' lengths, which are the same.
+    ///
+    /// A cube gradient is the difference of the cube direction, not of the
+    /// face coordinates, and can over-raise the level at a face seam. A NaN or
+    /// infinite coordinate now reaches the gradient, where level 0 was immune
+    /// to it.
     fn sample_gradients(&mut self, cs: &[V], n: usize) -> Option<Vec<V>> {
         if !sample_grad_on() || self.s.pixel || self.s.mesh.is_some() {
             return None;
         }
         let threads = self.s.threads?;
-        if threads.iter().product::<u32>() < 4 {
+        let group = threads.iter().product::<u32>();
+        if group < 4 || group % 4 != 0 {
             return None;
         }
         if !self.lane_blocks.get(self.cur_ir).copied().unwrap_or(false) {
             return None;
         }
+        // The gates [`Self::cross_lane`] applies to a quad operation in a
+        // compute program. It is not called: with no gradients the sample
+        // keeps level 0, and it need not pay for wave operations.
+        debug_assert!(
+            self.s.mesh.is_none() && self.s.threads.is_some(),
+            "cross_lane's gates and the sample's gradients disagree"
+        );
         let c = self.cur;
         // Three gradients per axis whatever the dimension, as `sampleGrad`
         // takes them (the unused ones are undefined).
