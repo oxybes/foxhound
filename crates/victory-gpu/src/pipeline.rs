@@ -136,6 +136,21 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .clone()
 }
 
+/// The 16 bytes at `0x04` of a DXBC container as 32 lowercase hex characters,
+/// empty if the container is too short to hold them.
+///
+/// The full digest is what the title profile matches a shader's role by
+/// (`wave_wide_refused`, `wave_wide`, `scene_kernel_64`, and so on), while
+/// `hash` keeps only the first 8 of those bytes; a warning that names the
+/// shader by `hash` alone cannot be turned into a profile entry.
+#[cfg(windows)]
+fn digest_hex(container: &[u8]) -> String {
+    match container.get(4..20) {
+        Some(digest) => digest.iter().map(|b| format!("{b:02x}")).collect(),
+        None => String::new(),
+    }
+}
+
 #[cfg(windows)]
 impl Shader {
     /// Marks a pixel program a draw of a bake's shape used (depth-less, four or more
@@ -270,6 +285,7 @@ impl Shader {
                         tracing::warn!(
                             stage = self.stage,
                             hash = %self.hash,
+                            digest = %digest_hex(&self.container),
                             error = %e,
                             "shader does not translate; its pipelines' draws are dropped"
                         );
@@ -1302,6 +1318,22 @@ mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
+
+    #[cfg(windows)]
+    #[test]
+    fn the_warning_names_the_full_digest() {
+        let mut container = vec![0u8; 20];
+        container[4..20].copy_from_slice(&[
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        ]);
+        assert_eq!(
+            super::digest_hex(&container),
+            "00112233445566778899aabbccddeeff"
+        );
+        // Shorter than the 20-byte header with the digest: nothing to name.
+        assert_eq!(super::digest_hex(&container[..19]), "");
+        assert_eq!(super::digest_hex(&[]), "");
+    }
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
         pipeline(p)
