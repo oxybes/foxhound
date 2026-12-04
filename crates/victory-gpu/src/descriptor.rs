@@ -2724,17 +2724,39 @@ mod tests {
             let source = elsewhere.as_mut_ptr() as u64;
             let sampler = [21, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
             create_sampler(std::ptr::null(), &sampler, source);
-            // SAFETY: the heap slot and source both hold 16 descriptor bytes.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    source as *const u8,
-                    memory.cast::<u8>().add(5 * 16),
-                    16,
-                )
-            };
-            assert!(!host.made(5));
-            sync_heaps();
-            assert!(host.made(5));
+            // Other tests' submissions sync every heap, this one too, and a round
+            // of theirs may take its page between the copy and the look, which
+            // makes the slot at once. A slot already made that way proves nothing,
+            // so the copy is tried at the next slot of the heap (64): written
+            // after that page was taken, it is looked at before a round can have
+            // consumed it again in all but the rarest runs.
+            let mut looked_before_sync = false;
+            for attempt in 0..10u32 {
+                let index = 5 + attempt;
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                // SAFETY: the heap slot and source both hold 16 descriptor bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        source as *const u8,
+                        memory.cast::<u8>().add(index as usize * 16),
+                        16,
+                    )
+                };
+                if host.made(index) {
+                    continue;
+                }
+                looked_before_sync = true;
+                // The round that sees the record there.
+                sync_heaps();
+                assert!(host.made(index));
+                break;
+            }
+            assert!(
+                looked_before_sync,
+                "another test's sync made every copy before this one could look"
+            );
         }
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         // SAFETY: this allocation belongs to the test.
